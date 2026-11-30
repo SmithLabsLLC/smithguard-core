@@ -756,6 +756,8 @@ class _PublicAssessmentRuntime:
                 await asyncio.gather(*tuple(self.owned_requests), return_exceptions=True)
             if self.release_drainer is not None:
                 await self.release_drainer
+            with suppress(Exception):
+                await self._drain_pending_refunds()
             maintenance.cancel()
             with suppress(asyncio.CancelledError):
                 await maintenance

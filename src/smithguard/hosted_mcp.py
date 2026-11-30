@@ -638,8 +638,10 @@ class HostedMCP:
                 "expiry": None,
             }
             sent_start = False
+            sent_complete = False
             disconnect_task: asyncio.Task[None] | None = None
             disconnected = False
+            expiry: datetime | None = None
             try:
                 async with asyncio.timeout(MCP_TIMEOUT_SECONDS):
                     body = bytearray()
@@ -704,22 +706,28 @@ class HostedMCP:
                         if expiry is None or self.clock() < expiry:
                             break
                 for message in messages:
-                    if disconnected:
+                    if disconnected or (expiry is not None and self.clock() >= expiry):
                         await self._refund_owner(mcp_owner)
                         return
                     await send(message)
-                    if message.get("type") == "http.response.start":
+                    msg_type = message.get("type")
+                    if msg_type == "http.response.start":
                         sent_start = True
+                    elif msg_type == "http.response.body" and not message.get("more_body", False):
+                        sent_complete = True
             except asyncio.CancelledError:
-                if not sent_start:
+                if not sent_complete:
                     await self._refund_owner(mcp_owner)
                 raise
             except (ValueError, TypeError, RecursionError, ValidationError):
-                if not sent_start:
+                if not sent_complete:
                     await self._refund_owner(mcp_owner)
-                await _rpc_error(400, -32602, "Invalid hosted MCP request")(scope, receive, send)
-            except Exception:
                 if not sent_start:
+                    await _rpc_error(400, -32602, "Invalid hosted MCP request")(
+                        scope, receive, send
+                    )
+            except Exception:
+                if not sent_complete:
                     await self._refund_owner(mcp_owner)
                 if not sent_start and not disconnected:
                     with suppress(Exception):
