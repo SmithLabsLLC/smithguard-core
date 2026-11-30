@@ -203,8 +203,16 @@ def test_public_openapi_is_the_only_generated_service_contract() -> None:
     assert public_openapi["servers"] == [{"url": "https://api.smithguard.io"}]
     assert _component_refs(public_openapi) <= set(public_openapi["components"]["schemas"])
     assert {path.name for path in GENERATED_ROOT.glob("openapi*.json")} == {
-        "openapi-public-beta.json"
+        "openapi-public-beta.json",
+        "openapi-summary.json",
     }
+    summary_openapi = json.loads(
+        (GENERATED_ROOT / "openapi-summary.json").read_text(encoding="utf-8")
+    )
+    assert summary_openapi["info"]["title"] == "SmithGuard Agent Summaries"
+    assert summary_openapi["servers"] == [{"url": "https://api.smithguard.io"}]
+    assert list(summary_openapi["paths"]) == ["/v1/artifacts/assessment-summary"]
+    assert _component_refs(summary_openapi) <= set(summary_openapi["components"]["schemas"])
 
 
 def test_exported_request_schemas_preserve_noncontainer_digest_constraint(contract_examples):

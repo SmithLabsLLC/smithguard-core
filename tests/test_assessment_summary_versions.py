@@ -10,7 +10,7 @@ from smithguard import summary_contract as contract
 from smithguard.assessment_summary import SummaryRejected, project_summary
 from smithguard.identifiers import parse_timestamp
 
-FIXTURES = Path(__file__).resolve().parents[1] / "integrations/t3/fixtures"
+FIXTURES = Path(__file__).resolve().parents[1] / "integrations/agent_summaries/fixtures"
 
 
 def assessment(version):

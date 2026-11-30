@@ -30,9 +30,15 @@ a skill and connecting its hosted tools are separate setup steps.
 ## Compact hosted summaries
 
 The [summary interface](docs/product/assessment-summary.md) returns bounded reports
-for one exact public npm or PyPI version through REST and a separate summary-only
-MCP profile. Reports carry explicit freshness, omissions and unsigned assurance.
-Source support and deployment availability are tracked separately.
+(<=32 KB) for one exact public package version or container image digest across all
+17 supported ecosystems through REST (`POST /v1/artifacts/assessment-summary`), a
+compact standalone OpenAPI schema (`GET /v1/openapi-summary.json`), and a separate
+summary-only MCP profile (`https://api.smithguard.io/mcp/summaries`). An optional
+instruction-only skill is available in
+[skills/assess-public-artifact-summary](skills/assess-public-artifact-summary/SKILL.md).
+Reports carry explicit freshness, omissions, per-record attribution where required,
+and unsigned assurance (`client_signature_verified: false`). Source support and
+deployment availability are tracked separately.
 
 ## Optional local Python client
 

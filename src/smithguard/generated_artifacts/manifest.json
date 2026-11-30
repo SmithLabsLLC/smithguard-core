@@ -1,7 +1,8 @@
 {
   "artifacts": {
     "src/smithguard/generated_artifacts/deploy-approval.schema.json": "sha256:3b6ea0336520aa381ac854818e2ec48cd6e4a74c043e52ee3ae534eec084cbf6",
-    "src/smithguard/generated_artifacts/openapi-public-beta.json": "sha256:1e3ff774b566d4488da4b2d55fdd39edef2f9ac3c410179d4c0a711238a8a1ed",
+    "src/smithguard/generated_artifacts/openapi-public-beta.json": "sha256:52fb739fd824a7ffcda4d229913d9c1aab2fcf8682eaa43a8beeaf2a6173952d",
+    "src/smithguard/generated_artifacts/openapi-summary.json": "sha256:72d1bdac41e3a20301564f4556fa46b2e624fb0855af71dac756b66f64229760",
     "src/smithguard/generated_artifacts/schemas/AffectedRange.schema.json": "sha256:a3103867ef21ce006f1bc8d893bbfe5df5b17a0b9016eb80632d26d673a4e8fa",
     "src/smithguard/generated_artifacts/schemas/ApprovalRecord.schema.json": "sha256:018adda1fba9146c37640e616f3317d1199d10d7b9fef0855fcd2db77ccf8faa",
     "src/smithguard/generated_artifacts/schemas/Artifact.schema.json": "sha256:78e0663210c1a6cb8a2e1488cd98632a6c8be981ae347655b623a3c10caabd31",
@@ -37,7 +38,7 @@
     "contracts/v1/contract-bundle.schema.json": "sha256:3d0910393fc56bc70b262ad196723e6dd81f7068c26941777b7c73923ea91876",
     "contracts/v1/deploy-approval.schema.json": "sha256:3b6ea0336520aa381ac854818e2ec48cd6e4a74c043e52ee3ae534eec084cbf6",
     "contracts/v1/operation-catalog.json": "sha256:340e9e6ff80060b95014c356b00bbcb4fbefeef84ad55a906fdb772d7d23ce77",
-    "src/smithguard/summary_contract.py": "sha256:8ce3df6b9788f10bfb18123f42319f04172bfceccc6cf964ac17ce5bf13bc39b"
+    "src/smithguard/summary_contract.py": "sha256:f2c56ef4f0039f4f5c16ac8cc829ceaed007d6cc840c572752b6e45c4e26feb5"
   },
   "schema_version": "1.0.0"
 }

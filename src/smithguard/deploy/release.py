@@ -1421,8 +1421,15 @@ def _site_payload(commit: str) -> dict[str, bytes]:
         paths.append(path)
     payload = {path: _git_blob(commit, path) for path in paths}
     try:
+        summary_contract = (
+            _git_blob(commit, "src/" + product_site.WHEEL_SUMMARY_CONTRACT_PATH)
+            if product_site.SUMMARY_CONTRACT_PATH in payload
+            else None
+        )
         product_site.verify_site_files(
-            payload, contract_bytes=_git_blob(commit, "src/" + product_site.WHEEL_CONTRACT_PATH)
+            payload,
+            contract_bytes=_git_blob(commit, "src/" + product_site.WHEEL_CONTRACT_PATH),
+            summary_contract_bytes=summary_contract,
         )
     except product_site.SiteError as error:
         raise ReleaseError(str(error)) from error
@@ -1447,7 +1454,19 @@ def _verify_product_site(files: Mapping[str, bytes]) -> None:
             ):
                 raise ReleaseError("packaged product contract exceeds its byte limit")
             contract = wheel.read(product_site.WHEEL_CONTRACT_PATH)
-        product_site.verify_site_files(files, contract_bytes=contract)
+            summary_contract: bytes | None = None
+            if product_site.SUMMARY_CONTRACT_PATH in files:
+                if (
+                    wheel.getinfo(product_site.WHEEL_SUMMARY_CONTRACT_PATH).file_size
+                    > product_site.MAX_SITE_MEMBER_BYTES
+                ):
+                    raise ReleaseError("packaged summary contract exceeds its byte limit")
+                summary_contract = wheel.read(product_site.WHEEL_SUMMARY_CONTRACT_PATH)
+        product_site.verify_site_files(
+            files,
+            contract_bytes=contract,
+            summary_contract_bytes=summary_contract,
+        )
     except (KeyError, zipfile.BadZipFile, product_site.SiteError) as error:
         raise ReleaseError("product payload or packaged API-contract binding is invalid") from error
 

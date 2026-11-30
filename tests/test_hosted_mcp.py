@@ -258,15 +258,35 @@ def test_foreign_origin_is_rejected_without_logging_values(mcp_client, caplog, o
 
 
 def test_host_origin_methods_and_exact_route_boundary(mcp_client, caplog):
-    assert (
-        rpc(mcp_client, "tools/list", headers={"Origin": "https://api.smithguard.io"}).status_code
-        == 200
-    )
+    for origin in (
+        "https://api.smithguard.io",
+        "https://claude.ai",
+        "https://chatgpt.com",
+        "http://localhost:6274",
+        "http://127.0.0.1:5173",
+    ):
+        ok = rpc(mcp_client, "tools/list", headers={"Origin": origin})
+        assert ok.status_code == 200
+        assert ok.headers["access-control-allow-origin"] == "*"
+        assert "access-control-allow-credentials" not in ok.headers
+        preflight = mcp_client.options("/mcp", headers={"Origin": origin})
+        assert preflight.status_code == 204
+        assert preflight.headers["access-control-allow-origin"] == "*"
+        assert preflight.headers["cache-control"] == "no-store"
+        assert "POST" in preflight.headers["access-control-allow-methods"]
+    paginated = rpc(mcp_client, "tools/list", {"cursor": None})
+    assert paginated.status_code == 200
+    bad_cursor = rpc(mcp_client, "tools/list", {"cursor": "stale-token"})
+    assert bad_cursor.status_code == 400
+    assert bad_cursor.json()["error"]["code"] == -32602
     response = rpc(mcp_client, "tools/list", headers={"Host": "synthetic-private-content.invalid"})
     assert response.status_code in {400, 421}
     assert "synthetic-private-content" not in response.text + caplog.text
-    for method in ("GET", "DELETE", "HEAD", "PUT", "OPTIONS"):
+    for method in ("GET", "DELETE", "HEAD", "PUT"):
         assert mcp_client.request(method, "/mcp").status_code == 405
+    get_with_origin = mcp_client.get("/mcp", headers={"Origin": "https://claude.ai"})
+    assert get_with_origin.status_code == 405
+    assert get_with_origin.headers["access-control-allow-origin"] == "*"
     assert mcp_client.post("/mcp/", json={}).status_code == 404
     assert not mcp_client.get("/mcp").headers.get("access-control-allow-origin")
 

@@ -259,7 +259,7 @@ def test_origin_symbol_platform_provenance_is_public_and_never_reachability(data
         "version": "0.9.0",
     }
     with Session(database.engine) as session, session.begin():
-        append_origin_advisory(
+        appended = append_origin_advisory(
             session,
             record=record,
             evidence_id="gbsec:evidence:origin-service",
@@ -282,6 +282,8 @@ def test_origin_symbol_platform_provenance_is_public_and_never_reachability(data
                     "license_expression": record.license_expression,
                     "attribution_urls": list(record.attribution_urls),
                     "context": dict(record.context),
+                    "catalog_event_id": appended.catalog_event_id,
+                    "state": record.state,
                 }
             },
         )

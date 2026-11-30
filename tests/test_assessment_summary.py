@@ -217,7 +217,15 @@ def test_rest_summary_reuses_cache_and_keeps_full_route_unchanged(database, monk
         {**COORDINATE, "registry_host": "private.example"},
         {**COORDINATE, "digest": "sha256:" + "a" * 64},
         {**COORDINATE, "files": [CANARY]},
-        {**COORDINATE, "ecosystem": "maven"},
+        {**COORDINATE, "ecosystem": "unsupported-ecosystem"},
+        {
+            "ecosystem": "go",
+            "name": "github.com/gin-gonic/gin",
+            "version": "1.9.1",
+            "registry_host": "pypi.org",
+        },
+        {"ecosystem": "oci", "name": "library/alpine", "version": "3.19.0"},
+        {"ecosystem": "oci", "name": "library/alpine", "digest": "sha256:" + "a" * 64},
     ],
 )
 def test_summary_rejections_are_closed_content_free_errors(database, body):
@@ -227,6 +235,658 @@ def test_summary_rejections_are_closed_content_free_errors(database, body):
     contract.ERROR_VALIDATOR.validate(response.json())
     assert CANARY not in response.text
     assert response.headers["cache-control"] == "no-store"
+    assert response.headers["access-control-allow-origin"] == "*"
+
+
+@pytest.mark.parametrize(
+    "request_body,expected_host",
+    [
+        (
+            {"ecosystem": "go", "name": "github.com/gin-gonic/gin", "version": "1.9.1"},
+            "proxy.golang.org",
+        ),
+        ({"ecosystem": "rust", "name": "serde", "version": "1.0.200"}, "crates.io"),
+        (
+            {
+                "ecosystem": "maven",
+                "name": "org.apache.logging.log4j:log4j-core",
+                "version": "2.14.1",
+            },
+            "repo1.maven.org",
+        ),
+        (
+            {"ecosystem": "swift", "name": "apple/swift-nio", "version": "2.65.0"},
+            "swiftpackageindex.com",
+        ),
+        (
+            {"ecosystem": "github-actions", "name": "actions/checkout", "version": "v4.1.0"},
+            "github.com",
+        ),
+        (
+            {
+                "ecosystem": "oci",
+                "registry_host": "ghcr.io",
+                "name": "example-org/example-image",
+                "digest": "sha256:" + "0123456789abcdef" * 4,
+                "version": "1.2.3",
+            },
+            "ghcr.io",
+        ),
+        (
+            {
+                "ecosystem": "docker",
+                "registry_host": "docker.io",
+                "name": "library/nginx",
+                "digest": "sha256:" + "fedcba9876543210" * 4,
+            },
+            "docker.io",
+        ),
+    ],
+)
+def test_summary_supports_broadened_ecosystems_and_container_digests(
+    database, request_body, expected_host
+):
+    with _public_client(database) as client:
+        rest = client.post(
+            contract.REST_PATH,
+            json=request_body,
+            headers={"Origin": "https://chatgpt.com"},
+        )
+        assert rest.status_code == 200, rest.text
+        assert rest.headers["access-control-allow-origin"] == "*"
+        payload = rest.json()
+        contract.SUMMARY_VALIDATOR.validate(payload)
+        assert payload["artifact"]["ecosystem"] == request_body["ecosystem"]
+        assert payload["artifact"]["registry_host"] == expected_host
+        mcp = _rpc(client, "tools/call", {"name": contract.TOOL_NAME, "arguments": request_body})
+        assert mcp.status_code == 200, mcp.text
+        assert mcp.json()["result"]["isError"] is False
+        contract.SUMMARY_VALIDATOR.validate(mcp.json()["result"]["structuredContent"])
+
+
+def test_summary_citations_allow_go_rustsec_repo_ghsa_and_version_tilde_and_id_plus(assessment):
+    for lane in assessment["source_freshness"]:
+        lane["unresolved_record_count"] = 0
+        lane["freshness_state"] = "fresh"
+    rustsec_pinned = (
+        "https://github.com/RustSec/advisory-db/blob/" + "a" * 40 + "/crates/RUSTSEC-2026-0042.json"
+    )
+    assessment["incidents"][0]["upstream_urls"] = [
+        "https://pkg.go.dev/vuln/GO-2026-1234",
+        rustsec_pinned,
+        "https://github.com/org/repo/security/advisories/GHSA-1234-abcd-5678",
+        "https://evil.example/phish",
+    ]
+    assessment["incidents"][0]["aliases"] = ["GHSA-1234-abcd-5678", "CVE-2026-1234+extra"]
+    assessment["incidents"][0]["source_reports"][0]["source_state_status"] = "current"
+    assessment["incidents"][0]["source_reports"][0]["source_fixed_versions"] = ["1.2.0~rc1"]
+    report = project_summary(assessment, assessment["artifact"], now=NOW)
+    contract.SUMMARY_VALIDATOR.validate(report)
+    assert report["incidents"][0]["citations"] == [
+        "https://pkg.go.dev/vuln/GO-2026-1234",
+        rustsec_pinned,
+        "https://github.com/org/repo/security/advisories/GHSA-1234-abcd-5678",
+    ]
+    assert "CVE-2026-1234+extra" in report["incidents"][0]["aliases"]
+    assert report["incidents"][0]["source_reports"][0]["source_fixed_versions"] == ["1.2.0~rc1"]
+
+
+def test_real_rustsec_and_go_catalog_records_preserve_canonical_citations_in_summary(database):
+    from smithguard.origin_advisories import append_origin_advisory, normalize_origin_record
+    from smithguard.supplemental_store import append_snapshot
+
+    commit = "a" * 40
+    rustsec_cc0_doc = {
+        "id": "RUSTSEC-2026-0123",
+        "published": "2026-08-04T00:00:00Z",
+        "modified": "2026-08-05T00:00:00Z",
+        "aliases": [],
+        "database_specific": {"license": "CC0-1.0"},
+        "affected": [
+            {
+                "package": {"ecosystem": "crates.io", "name": "demo-crate"},
+                "versions": ["1.2.3"],
+            }
+        ],
+    }
+    rustsec_ccby_doc = {
+        "id": "RUSTSEC-2026-0124",
+        "published": "2026-08-04T00:00:00Z",
+        "modified": "2026-08-05T00:00:00Z",
+        "aliases": ["GHSA-1234-abcd-5678"],
+        "references": [
+            {"type": "ADVISORY", "url": "https://github.com/advisories/GHSA-1234-abcd-5678"}
+        ],
+        "database_specific": {"license": "CC-BY-4.0"},
+        "affected": [
+            {
+                "package": {"ecosystem": "crates.io", "name": "demo-ccby-crate"},
+                "versions": ["1.2.3"],
+            }
+        ],
+    }
+    go_doc = {
+        "id": "GO-2026-1234",
+        "published": "2026-08-04T00:00:00Z",
+        "modified": "2026-08-05T00:00:00Z",
+        "aliases": [],
+        "database_specific": {
+            "review_status": "UNREVIEWED",
+            "url": "https://pkg.go.dev/vuln/GO-2026-1234",
+        },
+        "affected": [
+            {
+                "package": {"ecosystem": "Go", "name": "example.com/demo"},
+                "versions": ["1.2.3"],
+            }
+        ],
+    }
+    rustsec_cc0 = normalize_origin_record(
+        "rustsec", canonical_json_bytes(rustsec_cc0_doc), rustsec_commit=commit
+    )
+    rustsec_ccby = normalize_origin_record(
+        "rustsec", canonical_json_bytes(rustsec_ccby_doc), rustsec_commit=commit
+    )
+    go_record = normalize_origin_record("go", canonical_json_bytes(go_doc))
+    appended_events: dict[str, str] = {}
+    with Session(database.engine) as session, session.begin():
+        for idx, rec in enumerate((rustsec_cc0, rustsec_ccby, go_record)):
+            appended = append_origin_advisory(
+                session,
+                record=rec,
+                evidence_id=f"gbsec:evidence:catalog-test-{idx}",
+                governance_decision_id="gbsec:governance:catalog-test",
+                observed_at=NOW,
+            )
+            appended_events[rec.upstream_record_id] = appended.catalog_event_id
+    # Without verified origin_context snapshots, required Go/RustSec credit cannot be retained.
+    with _public_client(database) as client:
+        for coord in (
+            {"ecosystem": "rust", "name": "demo-crate", "version": "1.2.3"},
+            {"ecosystem": "go", "name": "example.com/demo", "version": "1.2.3"},
+        ):
+            missing_credit = client.post(contract.REST_PATH, json=coord)
+            assert missing_credit.status_code == 503
+            assert missing_credit.json()["error"]["code"] == "summary_unavailable"
+    # Missing catalog_event_id (with valid state) and missing state (with valid catalog_event_id)
+    # must each independently fail closed as summary_unavailable.
+    for offset, partial_fact in enumerate(
+        (
+            {"state": go_record.state},
+            {"catalog_event_id": appended_events[go_record.upstream_record_id]},
+        ),
+        start=1,
+    ):
+        with Session(database.engine) as session, session.begin():
+            append_snapshot(
+                session,
+                source_id=contract.GO_VULNDB,
+                mode="public",
+                state="complete",
+                observed_at=NOW + timedelta(seconds=offset),
+                source_as_of=go_record.source_modified_at,
+                document={"source_url": go_record.canonical_url},
+                facts={
+                    go_record.upstream_record_id: {
+                        "source_sha256": go_record.source_sha256,
+                        "license_expression": go_record.license_expression,
+                        "attribution_urls": list(go_record.attribution_urls),
+                        "context": dict(go_record.context),
+                        **partial_fact,
+                    }
+                },
+            )
+        with _public_client(database) as client:
+            unproven = client.post(
+                contract.REST_PATH,
+                json={"ecosystem": "go", "name": "example.com/demo", "version": "1.2.3"},
+            )
+            assert unproven.status_code == 503
+            assert unproven.json()["error"]["code"] == "summary_unavailable"
+    with Session(database.engine) as session, session.begin():
+        append_snapshot(
+            session,
+            source_id=contract.RUSTSEC,
+            mode="public",
+            state="complete",
+            observed_at=NOW + timedelta(seconds=3),
+            source_as_of=rustsec_cc0.source_modified_at,
+            document={"source_url": rustsec_cc0.canonical_url},
+            facts={
+                rec.upstream_record_id: {
+                    "source_sha256": rec.source_sha256,
+                    "license_expression": rec.license_expression,
+                    "attribution_urls": list(rec.attribution_urls),
+                    "context": dict(rec.context),
+                    "catalog_event_id": appended_events[rec.upstream_record_id],
+                    "state": rec.state,
+                }
+                for rec in (rustsec_cc0, rustsec_ccby)
+            },
+        )
+        append_snapshot(
+            session,
+            source_id=contract.GO_VULNDB,
+            mode="public",
+            state="complete",
+            observed_at=NOW + timedelta(seconds=3),
+            source_as_of=go_record.source_modified_at,
+            document={"source_url": go_record.canonical_url},
+            facts={
+                go_record.upstream_record_id: {
+                    "source_sha256": go_record.source_sha256,
+                    "license_expression": go_record.license_expression,
+                    "attribution_urls": list(go_record.attribution_urls),
+                    "context": dict(go_record.context),
+                    "catalog_event_id": appended_events[go_record.upstream_record_id],
+                    "state": go_record.state,
+                }
+            },
+        )
+    with _public_client(database) as client:
+        rust_summary = client.post(
+            contract.REST_PATH,
+            json={"ecosystem": "rust", "name": "demo-crate", "version": "1.2.3"},
+        )
+        assert rust_summary.status_code == 200, rust_summary.text
+        rust_body = rust_summary.json()
+        contract.SUMMARY_VALIDATOR.validate(rust_body)
+        assert rust_body["summary_schema_version"] == contract.ATTRIBUTED_VERSION
+        assert rust_body["result"] == "affected"
+        assert rust_body["incidents"][0]["citations"] == [
+            f"https://github.com/RustSec/advisory-db/blob/{commit}/crates/RUSTSEC-2026-0123.json"
+        ]
+        assert rust_body["incidents"][0]["source_reports"][0]["source_attribution"] == {
+            "name": contract.RUSTSEC_SOURCE_NAME,
+            "license": "CC0-1.0",
+            "record_url": f"https://github.com/RustSec/advisory-db/blob/{commit}/crates/RUSTSEC-2026-0123.json",
+            "original_source_urls": [],
+        }
+        rust_ccby_summary = client.post(
+            contract.REST_PATH,
+            json={"ecosystem": "rust", "name": "demo-ccby-crate", "version": "1.2.3"},
+        )
+        assert rust_ccby_summary.status_code == 200, rust_ccby_summary.text
+        rust_ccby_body = rust_ccby_summary.json()
+        contract.SUMMARY_VALIDATOR.validate(rust_ccby_body)
+        assert rust_ccby_body["summary_schema_version"] == contract.ATTRIBUTED_VERSION
+        assert rust_ccby_body["incidents"][0]["source_reports"][0]["source_attribution"] == {
+            "name": contract.RUSTSEC_SOURCE_NAME,
+            "license": "CC-BY-4.0",
+            "record_url": f"https://github.com/RustSec/advisory-db/blob/{commit}/crates/RUSTSEC-2026-0124.json",
+            "original_source_urls": ["https://github.com/advisories/GHSA-1234-abcd-5678"],
+        }
+        go_summary = client.post(
+            contract.REST_PATH,
+            json={"ecosystem": "go", "name": "example.com/demo", "version": "1.2.3"},
+        )
+        assert go_summary.status_code == 200, go_summary.text
+        go_body = go_summary.json()
+        contract.SUMMARY_VALIDATOR.validate(go_body)
+        assert go_body["summary_schema_version"] == contract.ATTRIBUTED_VERSION
+        assert go_body["result"] == "possibly_affected"
+        assert go_body["incidents"][0]["citations"] == ["https://pkg.go.dev/vuln/GO-2026-1234"]
+        assert go_body["incidents"][0]["source_reports"][0]["source_attribution"] == {
+            "name": contract.GO_SOURCE_NAME,
+            "license": contract.GO_LICENSE,
+            "record_url": "https://pkg.go.dev/vuln/GO-2026-1234",
+            "review_status": "UNREVIEWED",
+        }
+    # Mismatched catalog_event_id (with valid state) and mismatched state (with valid
+    # catalog_event_id) must each independently fail closed as summary_unavailable.
+    for offset, mismatched_fields in enumerate(
+        (
+            {"catalog_event_id": "gbsec:catalog-event:different", "state": go_record.state},
+            {
+                "catalog_event_id": appended_events[go_record.upstream_record_id],
+                "state": "withdrawn",
+            },
+        ),
+        start=10,
+    ):
+        with Session(database.engine) as session, session.begin():
+            append_snapshot(
+                session,
+                source_id=contract.GO_VULNDB,
+                mode="public",
+                state="complete",
+                observed_at=NOW + timedelta(seconds=offset),
+                source_as_of=go_record.source_modified_at,
+                document={"source_url": go_record.canonical_url},
+                facts={
+                    go_record.upstream_record_id: {
+                        "source_sha256": go_record.source_sha256,
+                        "license_expression": go_record.license_expression,
+                        "attribution_urls": list(go_record.attribution_urls),
+                        "context": {**dict(go_record.context), "review_status": "REVIEWED"},
+                        **mismatched_fields,
+                    }
+                },
+            )
+        with _public_client(database) as client:
+            mismatched = client.post(
+                contract.REST_PATH,
+                json={"ecosystem": "go", "name": "example.com/demo", "version": "1.2.3"},
+            )
+            assert mismatched.status_code == 503
+            assert mismatched.json()["error"]["code"] == "summary_unavailable"
+
+
+def test_rustsec_ccby_alias_verification_and_upstream_go_rustsec_limits(assessment):
+    from smithguard.assessment_summary import _source_attribution
+    from smithguard.service import _listed_incidents
+
+    commit = "b" * 40
+    blob = f"https://github.com/RustSec/advisory-db/blob/{commit}/crates/RUSTSEC-2026-0999.json"
+    related = "https://github.com/advisories/GHSA-aaaa-bbbb-cccc"
+    original = "https://github.com/advisories/GHSA-1111-2222-3333"
+    # Single GHSA and dual GHSA (original + related in OSV references) are both preserved.
+    single = {
+        "source_id": contract.RUSTSEC,
+        "upstream_record_id": "RUSTSEC-2026-0999",
+        "origin_context": {
+            "license_expression": "CC-BY-4.0",
+            "attribution_urls": [blob, original],
+            "context": {"attribution_complete": True},
+        },
+    }
+    assert _source_attribution(single)["original_source_urls"] == [original]
+    repo_advisory = "https://github.com/owner/repo/security/advisories/GHSA-1111-2222-3333"
+    dual = {
+        **single,
+        "origin_context": {
+            "license_expression": "CC-BY-4.0",
+            "attribution_urls": [blob, related, original, repo_advisory, original],
+            "context": {"attribution_complete": True},
+        },
+    }
+    assert _source_attribution(dual)["original_source_urls"] == sorted(
+        [related, original, repo_advisory]
+    )
+    # >4 distinct GHSA URLs (including repo + global for the same ID) hit summary_limit_exceeded.
+    too_many = {
+        **single,
+        "origin_context": {
+            "license_expression": "CC-BY-4.0",
+            "attribution_urls": [
+                blob,
+                repo_advisory,
+                original,
+                *(f"https://github.com/advisories/GHSA-1111-2222-000{i}" for i in range(3)),
+            ],
+            "context": {"attribution_complete": True},
+        },
+    }
+    with pytest.raises(SummaryRejected, match="summary_limit_exceeded"):
+        _source_attribution(too_many)
+    missing = {
+        **single,
+        "origin_context": {
+            "license_expression": "CC-BY-4.0",
+            "attribution_urls": [blob],
+            "context": {"attribution_complete": True},
+        },
+    }
+    with pytest.raises(SummaryRejected, match="summary_unavailable"):
+        _source_attribution(missing)
+
+    # Signed API preserves its prior 100-incident truncation behavior for Go/RustSec,
+    # while summary projection fails closed with summary_limit_exceeded on upstream truncation.
+    for ecosystem, credited_source in (("go", contract.GO_VULNDB), ("rust", contract.RUSTSEC)):
+        incidents = [
+            {
+                "incident_id": f"gbsec:catalog-incident:{idx:04d}",
+                "applies_to_version": True,
+                "source_reports": [
+                    {
+                        "source_id": credited_source
+                        if idx == 100
+                        else "gbsec:source:github-advisory-database",
+                        "upstream_record_id": f"REC-{idx:04d}",
+                    }
+                ],
+            }
+            for idx in range(101)
+        ]
+        listed, _, truncated = _listed_incidents(incidents)
+        assert len(listed) == 100 and truncated is True
+        doc = deepcopy(assessment)
+        doc["artifact"].update(
+            ecosystem=ecosystem,
+            name="example.com/demo" if ecosystem == "go" else "demo-crate",
+            registry_host="proxy.golang.org" if ecosystem == "go" else "crates.io",
+            version="1.2.3",
+            digest=None,
+        )
+        doc["incidents_truncated"] = True
+        with pytest.raises(SummaryRejected, match="summary_limit_exceeded"):
+            project_summary(doc, doc["artifact"], now=NOW)
+        doc["incidents_truncated"] = False
+        doc["incidents"][0]["source_reports_truncated"] = True
+        with pytest.raises(SummaryRejected, match="summary_limit_exceeded"):
+            project_summary(doc, doc["artifact"], now=NOW)
+
+
+def test_container_registry_cache_keys_do_not_collide_between_registries(database):
+    digest = "sha256:" + "0123456789abcdef" * 4
+    other_digest = "sha256:" + "fedcba9876543210" * 4
+    ghcr = {
+        "ecosystem": "oci",
+        "registry_host": "ghcr.io",
+        "name": "example-org/example-image",
+        "digest": digest,
+        "version": "1.2.3",
+    }
+    docker_io = {**ghcr, "registry_host": "docker.io"}
+    different = {**ghcr, "digest": other_digest}
+    with _public_client(database) as client:
+        full_ghcr = client.post("/v1/artifacts/assess", json=ghcr)
+        assert full_ghcr.status_code == 200, full_ghcr.text
+        summary_docker = client.post(contract.REST_PATH, json=docker_io)
+        assert summary_docker.status_code == 200, summary_docker.text
+        assert summary_docker.headers["x-smithguard-cache"] == "hit"
+        assert summary_docker.json()["artifact"]["registry_host"] == "docker.io"
+        summary_different = client.post(contract.REST_PATH, json=different)
+        assert summary_different.status_code == 200, summary_different.text
+        assert "x-smithguard-cache" not in summary_different.headers
+        assert summary_different.json()["artifact"]["digest"] == other_digest
+
+
+def test_summary_input_schema_and_runtime_version_rules_agree_across_all_17_ecosystems():
+    from jsonschema import Draft202012Validator
+
+    from smithguard.ecosystems import CANONICAL_ECOSYSTEMS, REGISTRY_HOSTS_BY_ECOSYSTEM
+    from smithguard.service import VersionNotExact, require_exact_version
+
+    validator = Draft202012Validator(contract.INPUT)
+    digest = "sha256:" + "a" * 64
+    samples = {
+        "npm": ("1.2.3", ["1.2", "^1.2.3", "latest"]),
+        "pypi": ("2.2.17", [">=2.0", "latest"]),
+        "github-actions": ("v4.1.0", ["v4", "main", "1.2"]),
+        "oci": ("1.2.3", ["1.2", "latest"]),
+        "docker": ("1.2.3", ["1.2", "latest"]),
+        "go": ("v1.9.1", ["v1.9", "latest"]),
+        "rust": ("1.0.200", ["1.0", "^1.0.0"]),
+        "composer": ("6.4.0", ["dev-main", "1.x-dev", "1.x", "latest"]),
+        "erlang": ("1.16.0", ["1.16", "latest"]),
+        "git": ("v1.2.3", ["HEAD", "main", "master", "latest"]),
+        "maven": ("3.14.0", ["1.0.0-SNAPSHOT", "latest"]),
+        "nuget": ("13.0.3", ["[13.0,)", "latest"]),
+        "open-vsx": ("1.2.3", ["1.2", "latest"]),
+        "pub": ("5.0.0", ["5.0", "latest"]),
+        "rubygems": ("7.1.3", ["~>7.1", "latest"]),
+        "swift": ("5.10.0", ["5.10", "latest"]),
+        "vscode": ("1.2.3", ["1.2", "latest"]),
+    }
+    assert set(samples) == set(CANONICAL_ECOSYSTEMS)
+    for ecosystem, (good, bad_versions) in samples.items():
+        host = sorted(REGISTRY_HOSTS_BY_ECOSYSTEM[ecosystem])[0]
+        base = (
+            {"ecosystem": ecosystem, "name": "org/demo", "registry_host": host, "digest": digest}
+            if ecosystem in {"oci", "docker"}
+            else {"ecosystem": ecosystem, "name": "demo-pkg", "registry_host": host}
+        )
+        assert validator.is_valid({**base, "version": good}), f"{ecosystem} rejected valid {good}"
+        require_exact_version(ecosystem, good)
+        for bad in bad_versions:
+            assert not validator.is_valid({**base, "version": bad}), (
+                f"{ecosystem} schema accepted invalid {bad}"
+            )
+            with pytest.raises(VersionNotExact):
+                require_exact_version(ecosystem, bad)
+    # Git summary contract strictly requires full 40/64-hex commit, SemVer, or valid refs/tags/.
+    for good_git in ("refs/tags/v1.2.3", "refs/tags/release/v1.2.3", "a" * 40):
+        assert validator.is_valid({"ecosystem": "git", "name": "org/repo", "version": good_git}), (
+            good_git
+        )
+    for bad_git in (
+        "refs/heads/main",
+        "origin/main",
+        "feature/stable",
+        "Refs/tags/v1.2.3",
+        "refs/Tags/v1.0.0",
+        "develop",
+        "refs/tags/release//v1.2.3",
+        "refs/tags/.hidden",
+        "refs/tags/v1.0..v2.0",
+        "refs/tags/v1.0.lock",
+        "refs/tags/v1.0/",
+        "refs/tags/v1.0\x00bad",
+        "refs/tags/v1.0\x07bad",
+        "refs/tags/v1.0\x1fbad",
+        "refs/tags/v1.0\x7fbad",
+    ):
+        assert not validator.is_valid(
+            {"ecosystem": "git", "name": "org/repo", "version": bad_git}
+        ), bad_git
+    for control in ("refs/tags/v1.0\x00bad", "refs/tags/v1.0\x07bad", "refs/tags/v1.0\x7fbad"):
+        with pytest.raises(VersionNotExact):
+            require_exact_version("git", control)
+    # Signed API preserves its prior Git compatibility for inputs that summary rejects.
+    require_exact_version("git", "develop")
+    require_exact_version("git", "Refs/tags/v1.2.3")
+    # GitHub Actions also accepts full 40-hex commit SHA.
+    assert validator.is_valid(
+        {"ecosystem": "github-actions", "name": "actions/checkout", "version": "a" * 40}
+    )
+    require_exact_version("github-actions", "a" * 40)
+
+
+def test_summary_openapi_sets_vary_origin_in_both_request_orders(database):
+    with _public_client(database) as client:
+        for order in (
+            [("https://chatgpt.com", 200), ("null", 403)],
+            [("http://evil.example", 403), ("https://claude.ai", 200)],
+        ):
+            for origin, expected_status in order:
+                resp = client.get(contract.OPENAPI_PATH, headers={"Origin": origin})
+                assert resp.status_code == expected_status
+                assert "origin" in (resp.headers.get("vary") or "").lower()
+                if expected_status == 200:
+                    assert resp.headers.get("access-control-allow-origin") == "*"
+                else:
+                    assert "access-control-allow-origin" not in resp.headers
+
+
+def test_summary_input_and_artifact_schemas_enforce_ecosystem_and_registry_rules():
+    digest = "sha256:" + "a" * 64
+    invalid_inputs = [
+        {"ecosystem": "npm", "name": "lodash", "digest": digest},
+        {"ecosystem": "npm", "name": "lodash", "version": "4.17.21", "digest": digest},
+        {
+            "ecosystem": "go",
+            "name": "example.com/mod",
+            "version": "1.0.0",
+            "registry_host": "pypi.org",
+        },
+        {"ecosystem": "oci", "name": "library/alpine", "version": "3.19.0"},
+        {"ecosystem": "oci", "name": "library/alpine", "digest": digest},
+        {
+            "ecosystem": "oci",
+            "name": "library/alpine",
+            "digest": digest,
+            "registry_host": "pypi.org",
+        },
+    ]
+    for candidate in invalid_inputs:
+        assert not contract.INPUT_VALIDATOR.is_valid(candidate), candidate
+    from jsonschema import Draft202012Validator
+
+    artifact_validator = Draft202012Validator(contract.ARTIFACT)
+    assert not artifact_validator.is_valid(
+        {
+            "ecosystem": "go",
+            "name": "example.com/mod",
+            "version": "1.0.0",
+            "digest": None,
+            "registry_host": "pypi.org",
+            "public_visibility": "asserted_public",
+        }
+    )
+    assert not artifact_validator.is_valid(
+        {
+            "ecosystem": "npm",
+            "name": "lodash",
+            "version": None,
+            "digest": digest,
+            "registry_host": "registry.npmjs.org",
+            "public_visibility": "asserted_public",
+        }
+    )
+
+
+def test_summary_cors_preflight_invalid_origin_and_compact_openapi(database):
+    with _public_client(database) as client:
+        preflight = client.options(contract.REST_PATH, headers={"Origin": "https://chatgpt.com"})
+        assert preflight.status_code == 204
+        assert preflight.headers["access-control-allow-origin"] == "*"
+        assert "POST" in preflight.headers["access-control-allow-methods"]
+        assert preflight.headers["cache-control"] == "no-store"
+
+        for bad_origin in (
+            "null",
+            "https://evil.example/path",
+            "https://example.com?",
+            "https://example.com#",
+            "https://@example.com",
+            "http://example.com",
+        ):
+            bad_preflight = client.options(contract.REST_PATH, headers={"Origin": bad_origin})
+            assert bad_preflight.status_code == 403, bad_origin
+            assert bad_preflight.json()["error"]["code"] == "invalid_origin"
+            assert "access-control-allow-origin" not in bad_preflight.headers
+
+            bad_post = client.post(
+                contract.REST_PATH,
+                json=COORDINATE,
+                headers={"Origin": bad_origin},
+            )
+            assert bad_post.status_code == 403, bad_origin
+            assert bad_post.json()["error"]["code"] == "invalid_origin"
+
+            bad_oas = client.get(contract.OPENAPI_PATH, headers={"Origin": bad_origin})
+            assert bad_oas.status_code == 403, bad_origin
+            assert "access-control-allow-origin" not in bad_oas.headers
+
+            bad_oas_opt = client.options(contract.OPENAPI_PATH, headers={"Origin": bad_origin})
+            assert bad_oas_opt.status_code == 403, bad_origin
+
+        oas_opt = client.options(contract.OPENAPI_PATH, headers={"Origin": "https://chatgpt.com"})
+        assert oas_opt.status_code == 204
+        assert oas_opt.headers["access-control-allow-origin"] == "*"
+        assert "GET" in oas_opt.headers["access-control-allow-methods"]
+
+        oas = client.get(contract.OPENAPI_PATH, headers={"Origin": "https://chatgpt.com"})
+        assert oas.status_code == 200
+        assert oas.headers["access-control-allow-origin"] == "*"
+        doc = oas.json()
+        assert list(doc["paths"]) == [contract.REST_PATH]
+        assert len(doc["paths"][contract.REST_PATH]["post"]["description"]) <= 300
+        assert len(oas.content) < 110_000
+        head_oas = client.head(contract.OPENAPI_PATH)
+        assert head_oas.status_code == 200
+        assert head_oas.content == b""
 
 
 def test_projection_failure_does_not_complete_quota_or_return_raw(database, monkeypatch):
@@ -341,6 +1001,10 @@ def test_real_summary_mcp_has_one_tool_and_identical_text_and_structured_content
     with _public_client(database) as client:
         tools = _rpc(client, "tools/list").json()["result"]["tools"]
         assert [tool["name"] for tool in tools] == [contract.TOOL_NAME]
+        assert _rpc(client, "tools/list", {"cursor": None}).status_code == 200
+        bad_cursor = _rpc(client, "tools/list", {"cursor": "stale-token"})
+        assert bad_cursor.status_code == 400
+        assert bad_cursor.json()["error"]["code"] == -32602
         assert tools[0]["outputSchema"]["oneOf"] == [contract.SUMMARY, contract.ERROR]
         response = _rpc(client, "tools/call", {"name": contract.TOOL_NAME, "arguments": COORDINATE})
         assert response.status_code == 200, response.text
@@ -413,3 +1077,991 @@ def test_caller_spelling_fix_preserves_wrong_identity_and_closed_field_guards(fi
     source = {**caller, "name": "flask", field: value}
     with pytest.raises(SummaryRejected, match="summary_identity_mismatch"):
         validate_summary_identity({"artifact": source}, caller)
+
+
+def test_universal_summary_skill_package_covers_all_ecosystems_and_major_harnesses():
+    from pathlib import Path
+
+    from smithguard.ecosystems import CANONICAL_ECOSYSTEMS
+
+    root = Path(__file__).resolve().parents[1] / "skills/assess-public-artifact-summary"
+    skill_md = (root / "SKILL.md").read_text(encoding="utf-8")
+    install_md = (root / "references/install.md").read_text(encoding="utf-8")
+    license_txt = (root / "LICENSE.txt").read_text(encoding="utf-8")
+    assert "name: assess-public-artifact-summary" in skill_md
+    assert 'version: "0.2.0"' in skill_md
+    assert "https://api.smithguard.io/mcp/summaries" in skill_md
+    assert "Apache License" in license_txt
+    for ecosystem in CANONICAL_ECOSYSTEMS:
+        assert f"`{ecosystem}`" in skill_md
+    for harness in (
+        "T3 Code",
+        "Claude Code",
+        "Claude Desktop",
+        "Antigravity",
+        "Codex",
+        "ChatGPT",
+        "Cursor",
+        "Windsurf",
+        "Cline",
+        "Zed",
+        "Gemini CLI",
+    ):
+        assert harness in install_md
+    assert "https://api.smithguard.io/v1/openapi-summary.json" in install_md
+
+
+def test_rest_and_mcp_reject_control_characters_in_git_tag(database):
+    from smithguard.service import VersionNotExact, require_exact_version
+
+    with pytest.raises(VersionNotExact):
+        require_exact_version("git", "refs/tags/v1.0\x07bad")
+    bad_versions = (
+        "refs/tags/v1.0\x07bad",
+        "refs/tags/latest",
+        "refs/tags/LATEST",
+        "refs/tags/stable",
+        "refs/tags/HEAD",
+    )
+    with _public_client(database) as client:
+        for version in bad_versions:
+            bad_args = {"ecosystem": "git", "name": "org/repo", "version": version}
+            rest = client.post(contract.REST_PATH, json=bad_args)
+            assert rest.status_code == 400
+            assert rest.json()["error"]["code"] == "invalid_request"
+            mcp = _rpc(client, "tools/call", {"name": contract.TOOL_NAME, "arguments": bad_args})
+            assert mcp.status_code == 400
+            assert mcp.json()["error"]["code"] == -32602
+        # Signed API and full /mcp preserve backwards compatibility for explicit Git refs.
+        signed_args = {"ecosystem": "git", "name": "org/repo", "version": "refs/tags/stable"}
+        signed_rest = client.post("/v1/artifacts/assess", json=signed_args)
+        assert signed_rest.status_code == 200, signed_rest.text
+        signed_mcp = client.post(
+            "/mcp",
+            headers={
+                "Accept": "application/json, text/event-stream",
+                "MCP-Protocol-Version": "2025-11-25",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "assess_public_artifact", "arguments": signed_args},
+            },
+        )
+        assert signed_mcp.status_code == 200, signed_mcp.text
+        assert signed_mcp.json()["result"]["isError"] is False
+
+
+def test_empty_port_origins_are_rejected_across_rest_mcp_and_openapi(database):
+    from smithguard.hosted_mcp import valid_browser_origin
+
+    assert valid_browser_origin("https://[::1]:8443")
+    assert valid_browser_origin("http://LOCALHOST:8443")
+    assert valid_browser_origin("https://" + "a" * 244 + ".com")
+    for bad_origin in (
+        "https://example.com:",
+        "http://localhost:",
+        "https://[::1]:",
+        "https://[::::]",
+        "https://[2001:db8:::1]",
+        "https://" + "a" * 245 + ".com",
+        "https://example.com:0",
+        "https://example.com:65536",
+        "https://example.com:99999",
+        "http://localhost:65536",
+    ):
+        assert not valid_browser_origin(bad_origin)
+    with _public_client(database) as client:
+        for bad_origin in (
+            "https://example.com:",
+            "http://localhost:",
+            "https://[::1]:",
+            "https://example.com:65536",
+            "http://localhost:65536",
+        ):
+            for method, path, body in (
+                ("POST", contract.REST_PATH, COORDINATE),
+                ("POST", contract.MCP_PATH, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+                ("GET", contract.OPENAPI_PATH, None),
+            ):
+                resp = client.request(method, path, json=body, headers={"Origin": bad_origin})
+                assert resp.status_code == 403
+                assert "access-control-allow-origin" not in resp.headers
+
+
+def test_go_and_rustsec_preserve_fix_evidence_when_fresh_and_clear_when_unresolved(
+    database, monkeypatch
+):
+    from datetime import timedelta
+
+    from sqlalchemy.orm import Session
+
+    from smithguard.identifiers import canonical_json_bytes, parse_timestamp
+    from smithguard.origin_advisories import append_origin_advisory, normalize_origin_record
+    from smithguard.supplemental_store import append_snapshot
+    from tools import verify_hosted_mcp
+
+    commit = "b" * 40
+    rust_doc = {
+        "id": "RUSTSEC-2026-0456",
+        "published": "2026-08-04T00:00:00Z",
+        "modified": "2026-08-05T00:00:00Z",
+        "aliases": [],
+        "database_specific": {"license": "CC0-1.0"},
+        "affected": [
+            {
+                "package": {"ecosystem": "crates.io", "name": "fix-demo-crate"},
+                "ranges": [
+                    {"type": "SEMVER", "events": [{"introduced": "1.0.0"}, {"fixed": "1.2.4"}]},
+                    {
+                        "type": "SEMVER",
+                        "events": [{"introduced": "1.0.0"}, {"last_affected": "1.2.3"}],
+                    },
+                ],
+                "versions": ["1.2.3"],
+            }
+        ],
+    }
+    go_doc = {
+        "id": "GO-2026-5678",
+        "published": "2026-08-04T00:00:00Z",
+        "modified": "2026-08-05T00:00:00Z",
+        "aliases": [],
+        "database_specific": {
+            "review_status": "REVIEWED",
+            "url": "https://pkg.go.dev/vuln/GO-2026-5678",
+        },
+        "affected": [
+            {
+                "package": {"ecosystem": "Go", "name": "example.com/fixdemo"},
+                "ranges": [
+                    {"type": "SEMVER", "events": [{"introduced": "1.0.0"}, {"fixed": "1.2.4"}]},
+                    {
+                        "type": "SEMVER",
+                        "events": [{"introduced": "1.0.0"}, {"last_affected": "1.2.3"}],
+                    },
+                ],
+                "versions": ["1.2.3"],
+            }
+        ],
+    }
+    rust_rec = normalize_origin_record(
+        "rustsec", canonical_json_bytes(rust_doc), rustsec_commit=commit
+    )
+    go_rec = normalize_origin_record("go", canonical_json_bytes(go_doc))
+    events: dict[str, str] = {}
+    # Seed stale snapshots first (monotonic observed_at): must clear fix/range evidence.
+    with Session(database.engine) as session, session.begin():
+        for idx, rec in enumerate((rust_rec, go_rec)):
+            appended = append_origin_advisory(
+                session,
+                record=rec,
+                evidence_id=f"gbsec:evidence:fix-test-{idx}",
+                governance_decision_id="gbsec:governance:fix-test",
+                observed_at=NOW - timedelta(hours=30),
+            )
+            events[rec.upstream_record_id] = appended.catalog_event_id
+        for source_id, rec in ((contract.RUSTSEC, rust_rec), (contract.GO_VULNDB, go_rec)):
+            append_snapshot(
+                session,
+                source_id=source_id,
+                mode="public",
+                state="complete",
+                observed_at=NOW - timedelta(hours=31),
+                source_as_of=NOW - timedelta(hours=32),
+                document={"source_url": rec.canonical_url},
+                facts={
+                    rec.upstream_record_id: {
+                        "source_sha256": rec.source_sha256,
+                        "license_expression": rec.license_expression,
+                        "attribution_urls": list(rec.attribution_urls),
+                        "context": dict(rec.context),
+                        "catalog_event_id": events[rec.upstream_record_id],
+                        "state": rec.state,
+                    }
+                },
+            )
+    coords = (
+        (contract.RUSTSEC, {"ecosystem": "rust", "name": "fix-demo-crate", "version": "1.2.3"}),
+        (
+            contract.GO_VULNDB,
+            {"ecosystem": "go", "name": "example.com/fixdemo", "version": "1.2.3"},
+        ),
+    )
+    with _public_client(database) as client:
+        for source_id, coord in coords:
+            rest = client.post(contract.REST_PATH, json=coord)
+            assert rest.status_code == 200, rest.text
+            mcp = _rpc(client, "tools/call", {"name": contract.TOOL_NAME, "arguments": coord})
+            assert mcp.status_code == 200, mcp.text
+            for body in (rest.json(), mcp.json()["result"]["structuredContent"]):
+                contract.SUMMARY_VALIDATOR.validate(body)
+                lane = next(
+                    item for item in body["source_freshness"] if item["source_id"] == source_id
+                )
+                assert lane["freshness_state"] == "stale"
+                assert lane["unresolved_record_count"] is None
+                report = body["incidents"][0]["source_reports"][0]
+                assert report["source_fixed_versions"] == []
+                assert report["fix_evidence"] == []
+                assert report["range_bound_evidence"] == []
+                assert report["fix_evidence_incomplete"] is True
+                assert body["check_state"] == "partial"
+    # Fresh snapshots (29h59m30s old, 30s before 30h limit) with unresolved_record_count=None
+    # retain fix & range evidence on REST & MCP; crossing 30h or a failed collection on the
+    # SAME running app (while coverage cache stays fresh <5m) immediately clears them.
+    with Session(database.engine) as session, session.begin():
+        for source_id, rec in ((contract.RUSTSEC, rust_rec), (contract.GO_VULNDB, go_rec)):
+            append_snapshot(
+                session,
+                source_id=source_id,
+                mode="public",
+                state="complete",
+                observed_at=NOW - timedelta(hours=29, minutes=59, seconds=30),
+                source_as_of=NOW - timedelta(hours=30),
+                document={"source_url": rec.canonical_url},
+                facts={
+                    rec.upstream_record_id: {
+                        "source_sha256": rec.source_sha256,
+                        "license_expression": rec.license_expression,
+                        "attribution_urls": list(rec.attribution_urls),
+                        "context": dict(rec.context),
+                        "catalog_event_id": events[rec.upstream_record_id],
+                        "state": rec.state,
+                    }
+                },
+            )
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import sessionmaker
+
+    from smithguard.anonymous_quota import AnonymousQuotaStore
+    from smithguard.api import create_public_beta_app
+    from smithguard.feeds import SnapshotSigner
+
+    clean_coords = (
+        (contract.RUSTSEC, {"ecosystem": "rust", "name": "fix-demo-crate", "version": "1.2.4"}),
+        (
+            contract.GO_VULNDB,
+            {"ecosystem": "go", "name": "example.com/fixdemo", "version": "1.2.4"},
+        ),
+    )
+    clock_now = [NOW]
+    monkeypatch.setattr(verify_hosted_mcp, "utc_now", lambda: clock_now[0])
+    live_app = create_public_beta_app(
+        session_factory=sessionmaker(database.engine),
+        signer=SnapshotSigner.ephemeral(),
+        base_url="https://security.example",
+        clock=lambda: clock_now[0],
+        anonymous_quota_store=AnonymousQuotaStore(),
+        anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+        trusted_proxy_header=True,
+    )
+    with TestClient(
+        live_app,
+        base_url="https://security.example",
+        client=("127.0.0.1", 50000),
+        headers={"X-Forwarded-For": "8.8.8.8"},
+    ) as live_client:
+        import time
+
+        for _ in range(100):
+            if live_client.get("/v1/coverage.json").status_code == 200:
+                break
+            time.sleep(0.02)
+        for source_id, coord in coords:
+            rest = live_client.post(contract.REST_PATH, json=coord)
+            assert rest.status_code == 200, rest.text
+            mcp = _rpc(live_client, "tools/call", {"name": contract.TOOL_NAME, "arguments": coord})
+            assert mcp.status_code == 200, mcp.text
+            for body in (rest.json(), mcp.json()["result"]["structuredContent"]):
+                contract.SUMMARY_VALIDATOR.validate(body)
+                # Shortened valid_until (30s before 30h deadline) must pass release verifier.
+                assert parse_timestamp(body["valid_until"]) == NOW + timedelta(seconds=30)
+                verify_hosted_mcp.validate_summary_document(body, coord)
+                lane = next(
+                    item for item in body["source_freshness"] if item["source_id"] == source_id
+                )
+                assert lane["freshness_state"] in {"fresh", "complete"}
+                assert lane["unresolved_record_count"] is None
+                report = body["incidents"][0]["source_reports"][0]
+                assert report["source_fixed_versions"] == ["1.2.4"]
+                assert report["fix_evidence"]
+                assert report["range_bound_evidence"]
+                assert report["fix_evidence_incomplete"] is False
+                assert body["omissions"]["source_contexts"] >= 1
+        # Warm no-advisory (not_affected) coordinates 30s before 30h limit as well.
+        for source_id, coord in clean_coords:
+            rest = live_client.post(contract.REST_PATH, json=coord)
+            assert rest.status_code == 200, rest.text
+            mcp = _rpc(live_client, "tools/call", {"name": contract.TOOL_NAME, "arguments": coord})
+            assert mcp.status_code == 200, mcp.text
+            for body in (rest.json(), mcp.json()["result"]["structuredContent"]):
+                contract.SUMMARY_VALIDATOR.validate(body)
+                assert body["incidents"] == []
+                assert parse_timestamp(body["valid_until"]) == NOW + timedelta(seconds=30)
+                verify_hosted_mcp.validate_summary_document(body, coord)
+                lane = next(
+                    item for item in body["source_freshness"] if item["source_id"] == source_id
+                )
+                assert lane["freshness_state"] == "fresh"
+        # Advance 31s across the 30h age limit on the same running app (coverage cache still <5m).
+        clock_now[0] = NOW + timedelta(seconds=31)
+        for source_id, coord in (*coords, *clean_coords):
+            rest = live_client.post(contract.REST_PATH, json=coord)
+            assert rest.status_code == 200, rest.text
+            mcp = _rpc(live_client, "tools/call", {"name": contract.TOOL_NAME, "arguments": coord})
+            assert mcp.status_code == 200, mcp.text
+            for body in (rest.json(), mcp.json()["result"]["structuredContent"]):
+                contract.SUMMARY_VALIDATOR.validate(body)
+                lane = next(
+                    item for item in body["source_freshness"] if item["source_id"] == source_id
+                )
+                assert lane["freshness_state"] == "stale"
+                if body["incidents"]:
+                    report = body["incidents"][0]["source_reports"][0]
+                    assert report["source_fixed_versions"] == []
+                    assert report["fix_evidence"] == []
+                    assert report["range_bound_evidence"] == []
+                    assert report["fix_evidence_incomplete"] is True
+                assert body["check_state"] == "partial"
+        # Append a fresh snapshot at +1m, warm cache, then append a failed collection at +2m
+        # while the coverage cache still says fresh: REST & MCP must immediately show failed
+        # for both affected and no-advisory (not_affected) coordinates.
+        clock_now[0] = NOW + timedelta(minutes=1)
+        with Session(database.engine) as session, session.begin():
+            for source_id, rec in ((contract.RUSTSEC, rust_rec), (contract.GO_VULNDB, go_rec)):
+                append_snapshot(
+                    session,
+                    source_id=source_id,
+                    mode="public",
+                    state="complete",
+                    observed_at=clock_now[0],
+                    source_as_of=rec.source_modified_at,
+                    document={"source_url": rec.canonical_url},
+                    facts={
+                        rec.upstream_record_id: {
+                            "source_sha256": rec.source_sha256,
+                            "license_expression": rec.license_expression,
+                            "attribution_urls": list(rec.attribution_urls),
+                            "context": dict(rec.context),
+                            "catalog_event_id": events[rec.upstream_record_id],
+                            "state": rec.state,
+                        }
+                    },
+                )
+        for _source_id, coord in (*coords, *clean_coords):
+            warm_again = live_client.post(contract.REST_PATH, json=coord)
+            assert warm_again.status_code == 200, warm_again.text
+        clock_now[0] = NOW + timedelta(minutes=2)
+        with Session(database.engine) as session, session.begin():
+            for source_id in (contract.RUSTSEC, contract.GO_VULNDB):
+                append_snapshot(
+                    session,
+                    source_id=source_id,
+                    mode="public",
+                    state="failed",
+                    observed_at=clock_now[0],
+                    source_as_of=None,
+                    document={"error": "upstream_unavailable"},
+                    facts={},
+                )
+        for source_id, coord in (*coords, *clean_coords):
+            rest = live_client.post(contract.REST_PATH, json=coord)
+            assert rest.status_code == 200, rest.text
+            mcp = _rpc(live_client, "tools/call", {"name": contract.TOOL_NAME, "arguments": coord})
+            assert mcp.status_code == 200, mcp.text
+            for body in (rest.json(), mcp.json()["result"]["structuredContent"]):
+                contract.SUMMARY_VALIDATOR.validate(body)
+                lane = next(
+                    item for item in body["source_freshness"] if item["source_id"] == source_id
+                )
+                assert lane["freshness_state"] == "failed"
+                if body["incidents"]:
+                    report = body["incidents"][0]["source_reports"][0]
+                    assert report["source_fixed_versions"] == []
+                    assert report["fix_evidence"] == []
+                    assert report["range_bound_evidence"] == []
+                    assert report["fix_evidence_incomplete"] is True
+                assert body["check_state"] == "partial"
+
+        # Failed collection inside the final 5 minutes before a previous successful snapshot's
+        # 30h deadline must NOT shorten valid_until and must pass the release verifier.
+        clock_now[0] = NOW + timedelta(minutes=2, seconds=5)
+        with Session(database.engine) as session, session.begin():
+            for source_id, rec in ((contract.RUSTSEC, rust_rec), (contract.GO_VULNDB, go_rec)):
+                append_snapshot(
+                    session,
+                    source_id=source_id,
+                    mode="public",
+                    state="complete",
+                    observed_at=clock_now[0],
+                    source_as_of=rec.source_modified_at,
+                    document={"source_url": rec.canonical_url},
+                    facts={
+                        rec.upstream_record_id: {
+                            "source_sha256": rec.source_sha256,
+                            "license_expression": rec.license_expression,
+                            "attribution_urls": list(rec.attribution_urls),
+                            "context": dict(rec.context),
+                            "catalog_event_id": events[rec.upstream_record_id],
+                            "state": rec.state,
+                        }
+                    },
+                )
+        # Re-open a fresh client 3 minutes before that snapshot's 30h deadline and append a
+        # failed attempt so the failed lane sits inside the final 5 minutes.
+        final_five = [NOW + timedelta(hours=29, minutes=59, seconds=5)]
+        monkeypatch.setattr(verify_hosted_mcp, "utc_now", lambda: final_five[0])
+        with Session(database.engine) as session, session.begin():
+            for source_id in (contract.RUSTSEC, contract.GO_VULNDB):
+                append_snapshot(
+                    session,
+                    source_id=source_id,
+                    mode="public",
+                    state="failed",
+                    observed_at=final_five[0],
+                    source_as_of=None,
+                    document={"error": "upstream_unavailable"},
+                    facts={},
+                )
+        fail_five_app = create_public_beta_app(
+            session_factory=sessionmaker(database.engine),
+            signer=SnapshotSigner.ephemeral(),
+            base_url="https://security.example",
+            clock=lambda: final_five[0],
+            anonymous_quota_store=AnonymousQuotaStore(),
+            anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+            trusted_proxy_header=True,
+        )
+        with TestClient(
+            fail_five_app,
+            base_url="https://security.example",
+            client=("127.0.0.1", 50000),
+            headers={"X-Forwarded-For": "8.8.8.8"},
+        ) as fail_client:
+            for _ in range(100):
+                if fail_client.get("/v1/coverage.json").status_code == 200:
+                    break
+                time.sleep(0.02)
+            for _source_id, coord in coords:
+                resp = fail_client.post(contract.REST_PATH, json=coord)
+                assert resp.status_code == 200, resp.text
+                body = resp.json()
+                assert parse_timestamp(body["valid_until"]) == final_five[0] + timedelta(
+                    seconds=contract.MAX_AGE_SECONDS
+                )
+                verify_hosted_mcp.validate_summary_document(body, coord)
+
+
+def test_mid_assessment_collector_commit_cannot_mix_old_verdict_with_newer_snapshot(
+    database, monkeypatch
+):
+    from datetime import timedelta
+
+    from sqlalchemy.orm import Session
+
+    from smithguard import service as service_module
+    from smithguard.identifiers import canonical_json_bytes
+    from smithguard.origin_advisories import append_origin_advisory, normalize_origin_record
+    from smithguard.supplemental_store import append_snapshot
+
+    go_doc = {
+        "id": "GO-2026-9991",
+        "published": "2026-08-04T00:00:00Z",
+        "modified": "2026-08-05T00:00:00Z",
+        "aliases": [],
+        "database_specific": {
+            "review_status": "REVIEWED",
+            "url": "https://pkg.go.dev/vuln/GO-2026-9991",
+        },
+        "affected": [
+            {
+                "package": {"ecosystem": "Go", "name": "example.com/racepkg"},
+                "ranges": [
+                    {"type": "SEMVER", "events": [{"introduced": "1.0.0"}, {"fixed": "1.2.4"}]}
+                ],
+                "versions": ["1.2.3"],
+            }
+        ],
+    }
+    go_rec = normalize_origin_record("go", canonical_json_bytes(go_doc))
+    initial_time = NOW - timedelta(hours=31)
+    with Session(database.engine) as session, session.begin():
+        append_snapshot(
+            session,
+            source_id=contract.GO_VULNDB,
+            mode="public",
+            state="complete",
+            observed_at=initial_time,
+            source_as_of=NOW - timedelta(hours=32),
+            document={"source_url": go_rec.canonical_url},
+            facts={},
+        )
+    real_source_state = service_module.source_state
+    committed = [False]
+
+    def race_source_state(session, source_id, *, now, receipts=None):
+        if source_id == contract.GO_VULNDB and not committed[0]:
+            committed[0] = True
+            with Session(database.engine) as writer, writer.begin():
+                appended = append_origin_advisory(
+                    writer,
+                    record=go_rec,
+                    evidence_id="gbsec:evidence:race-test",
+                    governance_decision_id="gbsec:governance:race-test",
+                    observed_at=NOW,
+                )
+                append_snapshot(
+                    writer,
+                    source_id=contract.GO_VULNDB,
+                    mode="public",
+                    state="complete",
+                    observed_at=NOW,
+                    source_as_of=go_rec.source_modified_at,
+                    document={"source_url": go_rec.canonical_url},
+                    facts={
+                        go_rec.upstream_record_id: {
+                            "source_sha256": go_rec.source_sha256,
+                            "license_expression": go_rec.license_expression,
+                            "attribution_urls": list(go_rec.attribution_urls),
+                            "context": dict(go_rec.context),
+                            "catalog_event_id": appended.catalog_event_id,
+                            "state": go_rec.state,
+                        }
+                    },
+                )
+        return real_source_state(session, source_id, now=now, receipts=receipts)
+
+    coord = {"ecosystem": "go", "name": "example.com/racepkg", "version": "1.2.3"}
+    with _public_client(database) as client:
+        monkeypatch.setattr(service_module, "source_state", race_source_state)
+        first = client.post(contract.REST_PATH, json=coord)
+        assert first.status_code == 200, first.text
+        first_body = first.json()
+        lane = next(
+            item
+            for item in first_body["source_freshness"]
+            if item["source_id"] == contract.GO_VULNDB
+        )
+        # Single REPEATABLE READ snapshot never mixes old result with newer fresh snapshot.
+        assert committed[0] is True
+        assert first_body["incidents"] == []
+        assert first_body["result"] in {"not_affected", "unknown"}
+        assert lane["freshness_state"] == "stale"
+        assert first_body["check_state"] == "partial"
+        # Next request observes the committed correction and fresh snapshot together.
+        second = client.post(contract.REST_PATH, json=coord)
+        assert second.status_code == 200, second.text
+        second_body = second.json()
+        assert second_body["result"] == "affected"
+        lane2 = next(
+            item
+            for item in second_body["source_freshness"]
+            if item["source_id"] == contract.GO_VULNDB
+        )
+        assert lane2["freshness_state"] == "fresh"
+
+
+def test_quota_completion_spanning_origin_deadline_recomputes_stale_summary(database):
+    import time
+    from datetime import timedelta
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import Session, sessionmaker
+
+    from smithguard.anonymous_quota import AnonymousQuotaStore
+    from smithguard.api import create_public_beta_app
+    from smithguard.feeds import SnapshotSigner
+    from smithguard.identifiers import canonical_json_bytes
+    from smithguard.origin_advisories import append_origin_advisory, normalize_origin_record
+    from smithguard.supplemental_store import append_snapshot
+
+    go_doc = {
+        "id": "GO-2026-9992",
+        "published": "2026-08-04T00:00:00Z",
+        "modified": "2026-08-05T00:00:00Z",
+        "aliases": [],
+        "database_specific": {
+            "review_status": "REVIEWED",
+            "url": "https://pkg.go.dev/vuln/GO-2026-9992",
+        },
+        "affected": [
+            {
+                "package": {"ecosystem": "Go", "name": "example.com/quotarace"},
+                "ranges": [
+                    {"type": "SEMVER", "events": [{"introduced": "1.0.0"}, {"fixed": "1.2.4"}]}
+                ],
+                "versions": ["1.2.3"],
+            }
+        ],
+    }
+    go_rec = normalize_origin_record("go", canonical_json_bytes(go_doc))
+    with Session(database.engine) as session, session.begin():
+        appended = append_origin_advisory(
+            session,
+            record=go_rec,
+            evidence_id="gbsec:evidence:quota-race",
+            governance_decision_id="gbsec:governance:quota-race",
+            observed_at=NOW - timedelta(hours=30),
+        )
+        append_snapshot(
+            session,
+            source_id=contract.GO_VULNDB,
+            mode="public",
+            state="complete",
+            observed_at=NOW - timedelta(hours=29, minutes=59, seconds=58),
+            source_as_of=NOW - timedelta(hours=30),
+            document={"source_url": go_rec.canonical_url},
+            facts={
+                go_rec.upstream_record_id: {
+                    "source_sha256": go_rec.source_sha256,
+                    "license_expression": go_rec.license_expression,
+                    "attribution_urls": list(go_rec.attribution_urls),
+                    "context": dict(go_rec.context),
+                    "catalog_event_id": appended.catalog_event_id,
+                    "state": go_rec.state,
+                }
+            },
+        )
+    clock_now = [NOW]
+
+    class AdvancingQuotaStore(AnonymousQuotaStore):
+        def complete(self, reservation, *, now):
+            clock_now[0] = NOW + timedelta(seconds=5)
+            return super().complete(reservation, now=clock_now[0])
+
+    app = create_public_beta_app(
+        session_factory=sessionmaker(database.engine),
+        signer=SnapshotSigner.ephemeral(),
+        base_url="https://security.example",
+        clock=lambda: clock_now[0],
+        anonymous_quota_store=AdvancingQuotaStore(),
+        anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+        trusted_proxy_header=True,
+    )
+    coord = {"ecosystem": "go", "name": "example.com/quotarace", "version": "1.2.3"}
+    with TestClient(
+        app,
+        base_url="https://security.example",
+        client=("127.0.0.1", 50000),
+        headers={"X-Forwarded-For": "8.8.8.8"},
+    ) as client:
+        for _ in range(100):
+            if client.get("/v1/coverage.json").status_code == 200:
+                break
+            time.sleep(0.02)
+        resp = client.post(contract.REST_PATH, json=coord)
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        lane = next(
+            item for item in body["source_freshness"] if item["source_id"] == contract.GO_VULNDB
+        )
+        assert lane["freshness_state"] == "stale"
+        report = body["incidents"][0]["source_reports"][0]
+        assert report["source_fixed_versions"] == []
+        assert report["fix_evidence"] == []
+        assert report["fix_evidence_incomplete"] is True
+        assert body["check_state"] == "partial"
+
+
+def test_fractional_origin_observation_timestamp_does_not_loop_at_cutoff(database, monkeypatch):
+    from datetime import timedelta
+
+    from sqlalchemy.orm import Session, sessionmaker
+
+    from smithguard import api
+    from smithguard.anonymous_quota import AnonymousQuotaStore
+    from smithguard.feeds import SnapshotSigner
+    from smithguard.identifiers import canonical_json_bytes
+    from smithguard.origin_advisories import append_origin_advisory, normalize_origin_record
+    from smithguard.supplemental_store import append_snapshot
+    from tests.api_client import TestClient
+
+    go_doc = {
+        "id": "GO-2026-9993",
+        "published": "2026-08-04T00:00:00Z",
+        "modified": "2026-08-05T00:00:00Z",
+        "aliases": [],
+        "database_specific": {
+            "review_status": "REVIEWED",
+            "url": "https://pkg.go.dev/vuln/GO-2026-9993",
+        },
+        "affected": [
+            {
+                "package": {"ecosystem": "Go", "name": "example.com/fraccutoff"},
+                "ranges": [
+                    {"type": "SEMVER", "events": [{"introduced": "1.0.0"}, {"fixed": "1.2.4"}]}
+                ],
+                "versions": ["1.2.3"],
+            }
+        ],
+    }
+    go_rec = normalize_origin_record("go", canonical_json_bytes(go_doc))
+    observed = NOW - timedelta(hours=30) + timedelta(microseconds=750_000)
+    fixed_clock = NOW + timedelta(microseconds=200_000)
+    with Session(database.engine) as session, session.begin():
+        appended = append_origin_advisory(
+            session,
+            record=go_rec,
+            evidence_id="gbsec:evidence:frac-cutoff",
+            governance_decision_id="gbsec:governance:frac-cutoff",
+            observed_at=NOW - timedelta(hours=30),
+        )
+        append_snapshot(
+            session,
+            source_id=contract.GO_VULNDB,
+            mode="public",
+            state="complete",
+            observed_at=observed,
+            source_as_of=NOW - timedelta(hours=31),
+            document={"source_url": go_rec.canonical_url},
+            facts={
+                go_rec.upstream_record_id: {
+                    "source_sha256": go_rec.source_sha256,
+                    "license_expression": go_rec.license_expression,
+                    "attribution_urls": list(go_rec.attribution_urls),
+                    "context": dict(go_rec.context),
+                    "catalog_event_id": appended.catalog_event_id,
+                    "state": go_rec.state,
+                }
+            },
+        )
+    calls = [0]
+    real_assess = api.SmithGuardService.assess_public_artifact
+
+    def counting_assess(self, session, payload):
+        calls[0] += 1
+        return real_assess(self, session, payload)
+
+    monkeypatch.setattr(api.SmithGuardService, "assess_public_artifact", counting_assess)
+    app = api.create_public_beta_app(
+        session_factory=sessionmaker(database.engine),
+        signer=SnapshotSigner.ephemeral(),
+        base_url="https://api.smithguard.io",
+        clock=lambda: fixed_clock,
+        anonymous_quota_store=AnonymousQuotaStore(),
+        anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+    )
+    coord = {"ecosystem": "go", "name": "example.com/fraccutoff", "version": "1.2.3"}
+    with TestClient(app, base_url="https://api.smithguard.io", client=("8.8.8.8", 50000)) as client:
+        signed = client.post("/v1/artifacts/assess", json=coord)
+        assert signed.status_code == 200, signed.text
+        assert calls[0] == 1
+        signed_lane = next(
+            item
+            for item in signed.json()["source_freshness"]
+            if item["source_id"] == contract.GO_VULNDB
+        )
+        assert signed_lane["freshness_state"] == "stale"
+        summary = client.post(contract.REST_PATH, json=coord)
+        assert summary.status_code == 200, summary.text
+        assert calls[0] <= 2
+        sum_lane = next(
+            item
+            for item in summary.json()["source_freshness"]
+            if item["source_id"] == contract.GO_VULNDB
+        )
+        assert sum_lane["freshness_state"] == "stale"
+        assert summary.json()["incidents"][0]["source_reports"][0]["source_fixed_versions"] == []
+
+
+def test_cache_hit_crossing_origin_cutoff_during_projection_recomputes(database, monkeypatch):
+    from datetime import timedelta
+
+    from sqlalchemy.orm import Session, sessionmaker
+
+    from smithguard import api
+    from smithguard.anonymous_quota import AnonymousQuotaStore
+    from smithguard.feeds import SnapshotSigner
+    from smithguard.identifiers import canonical_json_bytes, parse_timestamp
+    from smithguard.origin_advisories import append_origin_advisory, normalize_origin_record
+    from smithguard.supplemental_store import append_snapshot
+    from tests.api_client import TestClient
+
+    go_doc = {
+        "id": "GO-2026-9994",
+        "published": "2026-08-04T00:00:00Z",
+        "modified": "2026-08-05T00:00:00Z",
+        "aliases": [],
+        "database_specific": {
+            "review_status": "REVIEWED",
+            "url": "https://pkg.go.dev/vuln/GO-2026-9994",
+        },
+        "affected": [
+            {
+                "package": {"ecosystem": "Go", "name": "example.com/cachehitcutoff"},
+                "ranges": [
+                    {"type": "SEMVER", "events": [{"introduced": "1.0.0"}, {"fixed": "1.2.4"}]}
+                ],
+                "versions": ["1.2.3"],
+            }
+        ],
+    }
+    go_rec = normalize_origin_record("go", canonical_json_bytes(go_doc))
+    with Session(database.engine) as session, session.begin():
+        appended = append_origin_advisory(
+            session,
+            record=go_rec,
+            evidence_id="gbsec:evidence:cache-hit-cutoff",
+            governance_decision_id="gbsec:governance:cache-hit-cutoff",
+            observed_at=NOW - timedelta(hours=30),
+        )
+        append_snapshot(
+            session,
+            source_id=contract.GO_VULNDB,
+            mode="public",
+            state="complete",
+            observed_at=NOW - timedelta(hours=29, minutes=59, seconds=58),
+            source_as_of=NOW - timedelta(hours=30),
+            document={"source_url": go_rec.canonical_url},
+            facts={
+                go_rec.upstream_record_id: {
+                    "source_sha256": go_rec.source_sha256,
+                    "license_expression": go_rec.license_expression,
+                    "attribution_urls": list(go_rec.attribution_urls),
+                    "context": dict(go_rec.context),
+                    "catalog_event_id": appended.catalog_event_id,
+                    "state": go_rec.state,
+                }
+            },
+        )
+    clock_now = [NOW]
+    real_project = api.project_summary
+    proj_calls = [0]
+
+    def advancing_project(document, artifact, *, now):
+        proj_calls[0] += 1
+        if proj_calls[0] == 2:
+            # Cross the 30h Go cutoff mid-projection on the warmed cache hit.
+            clock_now[0] = NOW + timedelta(seconds=5)
+            now = clock_now[0]
+        return real_project(document, artifact, now=now)
+
+    monkeypatch.setattr(api, "project_summary", advancing_project)
+    app = api.create_public_beta_app(
+        session_factory=sessionmaker(database.engine),
+        signer=SnapshotSigner.ephemeral(),
+        base_url="https://api.smithguard.io",
+        clock=lambda: clock_now[0],
+        anonymous_quota_store=AnonymousQuotaStore(),
+        anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+    )
+    coord = {"ecosystem": "go", "name": "example.com/cachehitcutoff", "version": "1.2.3"}
+    with TestClient(app, base_url="https://api.smithguard.io", client=("8.8.8.8", 50000)) as client:
+        warm = client.post(contract.REST_PATH, json=coord)
+        assert warm.status_code == 200, warm.text
+        assert warm.json()["incidents"][0]["source_reports"][0]["source_fixed_versions"] == [
+            "1.2.4"
+        ]
+        # Second request hits cache, crosses 30h cutoff during projection, and must recompute.
+        second = client.post(contract.REST_PATH, json=coord)
+        assert second.status_code == 200, second.text
+        assert second.headers.get("x-smithguard-cache") != "hit"
+        body = second.json()
+        assert parse_timestamp(body["assessment"]["updated_at"]) == NOW + timedelta(seconds=5)
+        lane = next(
+            item for item in body["source_freshness"] if item["source_id"] == contract.GO_VULNDB
+        )
+        assert lane["freshness_state"] == "stale"
+        report = body["incidents"][0]["source_reports"][0]
+        assert report["source_fixed_versions"] == []
+        assert report["fix_evidence"] == []
+        assert report["fix_evidence_incomplete"] is True
+        assert body["check_state"] == "partial"
+
+
+def test_options_preflight_logs_usage_without_skewing_assessment_pressure():
+    import asyncio
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from smithguard.api import UsageCounter, UsageCounts
+
+    usage = UsageCounts()
+    now = datetime(2026, 11, 30, tzinfo=UTC)
+
+    async def inner(scope, _receive, send):
+        scope["route"] = SimpleNamespace(path=contract.REST_PATH)
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    middleware = UsageCounter(inner, usage=usage)
+
+    async def run(method: str) -> None:
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(_message):
+            pass
+
+        await middleware(
+            {"type": "http", "method": method, "path": contract.REST_PATH}, receive, send
+        )
+
+    asyncio.run(run("OPTIONS"))
+    assert usage.counts[(contract.REST_PATH, "OPTIONS", 204)] == 1
+    assert usage.pressure.document(now=now)["requests"] == 0
+    asyncio.run(run("POST"))
+    assert usage.counts[(contract.REST_PATH, "POST", 204)] == 1
+    assert usage.pressure.document(now=now)["requests"] == 1
+
+
+def test_site_verifier_binds_summary_openapi_mirror_to_packaged_schema():
+    import hashlib
+    import json
+
+    from smithguard.deploy import site
+
+    contract_bytes = b'{"openapi":"3.1.0","info":{"title":"full"}}\n'
+    summary_bytes = b'{"openapi":"3.1.0","info":{"title":"summary"}}\n'
+    files = {path: b"synthetic\n" for path in site.REQUIRED_PATHS}
+    files[site.CONTRACT_PATH] = contract_bytes
+    files[site.SUMMARY_CONTRACT_PATH] = summary_bytes
+    files["site/agents/index.json"] = json.dumps(
+        {
+            "schema_version": "1.1.0",
+            "product": {"name": "SmithGuard", "website_url": "https://smithguard.io/"},
+            "reviewed_contract_snapshot": {"sha256": hashlib.sha256(contract_bytes).hexdigest()},
+        },
+        sort_keys=True,
+    ).encode("ascii")
+    manifest = json.dumps(
+        {
+            "schema_version": "1.1.0",
+            "as_of": "2026-11-30",
+            "profile": "product",
+            "canonical_url": "https://smithguard.io",
+            "files": {
+                path.removeprefix("site/"): {
+                    "sha256": hashlib.sha256(body).hexdigest(),
+                    "size": len(body),
+                }
+                for path, body in files.items()
+                if path not in {site.MANIFEST_PATH, site.PROVENANCE_PATH}
+            },
+        },
+        sort_keys=True,
+    ).encode("ascii")
+    files[site.MANIFEST_PATH] = manifest
+    files[site.PROVENANCE_PATH] = json.dumps(
+        {
+            "schema_version": "1.0.0",
+            "source_repository": "SmithLabsLLC/smithlabs_website",
+            "source_commit": "b" * 40,
+            "build_entrypoint": "src/build.mjs",
+            "build_profile": "product",
+            "artifact_manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+            "contract_sha256": hashlib.sha256(contract_bytes).hexdigest(),
+        },
+        sort_keys=True,
+    ).encode("ascii")
+    site.verify_site_files(
+        files, contract_bytes=contract_bytes, summary_contract_bytes=summary_bytes
+    )
+    with pytest.raises(site.SiteError, match="summary OpenAPI mirror"):
+        site.verify_site_files(files, contract_bytes=contract_bytes)
+    with pytest.raises(site.SiteError, match="summary OpenAPI mirror"):
+        site.verify_site_files(
+            files, contract_bytes=contract_bytes, summary_contract_bytes=b"different\n"
+        )

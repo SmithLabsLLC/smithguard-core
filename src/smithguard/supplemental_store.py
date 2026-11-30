@@ -282,6 +282,11 @@ def snapshot_facts(
     return {row.subject_id: row.document for row in rows}
 
 
+def origin_fresh_until(observed_at: datetime) -> datetime:
+    """Second-precision freshness deadline matching serialized ISO timestamps."""
+    return require_aware_utc(observed_at).replace(microsecond=0) + MAX_AGE
+
+
 def source_state(
     session: Session,
     source_id: str,
@@ -300,7 +305,10 @@ def source_state(
         return "failed", complete
     if complete is None:
         return "missing", None
-    if now < complete.observed_at or now - complete.observed_at > MAX_AGE:
+    if source_id in {GO_SOURCE, RUST_SOURCE}:
+        if now < complete.observed_at or now >= origin_fresh_until(complete.observed_at):
+            return "stale", complete
+    elif now < complete.observed_at or now - complete.observed_at > MAX_AGE:
         return "stale", complete
     # EPSS describes a dated model output; re-fetching old scores cannot refresh it.
     if source_id == EPSS_SOURCE and (
@@ -365,14 +373,21 @@ def cve_context(
 
 
 def origin_context_for_reports(
-    session: Session, reports: list[dict[str, Any]], *, now: datetime
+    session: Session,
+    reports: list[dict[str, Any]],
+    *,
+    now: datetime,
 ) -> tuple[dict[tuple[str, str], dict[str, Any]], str]:
     """Read only the precise origin records requested by current package reports."""
-    selected = {
-        (report["source_id"], report["upstream_record_id"])
-        for report in reports
-        if report["source_id"] in {RUST_SOURCE, GO_SOURCE}
-    }
+    expected_by_key: dict[tuple[str, str], tuple[bool, str | None, str | None]] = {}
+    for report in reports:
+        if report["source_id"] in {RUST_SOURCE, GO_SOURCE}:
+            expected_by_key[(report["source_id"], report["upstream_record_id"])] = (
+                "_catalog_event_id" in report,
+                report.get("_catalog_event_id"),
+                report.get("state"),
+            )
+    selected = set(expected_by_key)
     if len(selected) > 1000:
         raise SupplementalStoreError("origin context exceeds its bounded report query")
     result = {}
@@ -396,6 +411,16 @@ def origin_context_for_reports(
             continue
         facts = snapshot_facts(session, snapshot.snapshot_id, ids)
         for subject, document in facts.items():
+            require_revision, expected_event_id, expected_state = expected_by_key[
+                (source_id, subject)
+            ]
+            if require_revision:
+                fact_event_id = document.get("catalog_event_id")
+                if not expected_event_id or not fact_event_id or fact_event_id != expected_event_id:
+                    continue
+                fact_state = document.get("state")
+                if not expected_state or not fact_state or fact_state != expected_state:
+                    continue
             result[(source_id, subject)] = {
                 "state": state,
                 "snapshot_id": snapshot.snapshot_id,

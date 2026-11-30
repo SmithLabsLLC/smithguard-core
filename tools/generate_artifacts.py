@@ -539,6 +539,25 @@ def _build_public_beta_openapi(
     paths["/v1/emerging-leads.json"] = deepcopy(PATH)
     paths.update(deepcopy(bulletin_paths()))
     paths[summary_contract.REST_PATH] = summary_contract.openapi_path()
+    paths[summary_contract.OPENAPI_PATH] = {
+        "get": {
+            "operationId": "get_summary_openapi",
+            "summary": "Read the compact standalone OpenAPI 3.1 contract for Agent Summaries",
+            "x-smithguard-availability": "public_beta",
+            "x-smithguard-read-only": True,
+            "x-smithguard-public-service-allowed": True,
+            "responses": {
+                "200": {
+                    "description": "Compact OpenAPI 3.1 JSON document for summary-only callers.",
+                    "content": {
+                        "application/json": {
+                            "schema": {"type": "object"},
+                        }
+                    },
+                }
+            },
+        }
+    }
     all_components = {
         **deepcopy(definitions),
         **deepcopy(BULLETIN_COMPONENTS),
@@ -629,9 +648,17 @@ def _generate_tree(destination: Path) -> None:
     models_schema = module.SmithguardV1ContractBundle.model_json_schema(mode="validation")
     _restore_request_constraints(models_schema["$defs"]["PublicArtifactAssessmentRequest"], schema)
     (schema_root / "contract-models.schema.json").write_bytes(_canonical_json(models_schema))
-    (artifact_root / "openapi-public-beta.json").write_bytes(
-        _canonical_json(_build_public_beta_openapi(schema, catalog))
+    openapi_public_beta = _build_public_beta_openapi(schema, catalog)
+    (artifact_root / "openapi-public-beta.json").write_bytes(_canonical_json(openapi_public_beta))
+    from smithguard import summary_contract
+
+    summary_openapi = summary_contract.summary_openapi_document(
+        server_url=PUBLIC_API_SERVER,
+        version=PROJECT_VERSION,
+        contract_version=schema["x-smithguard-contract-version"],
+        error_response_schema=openapi_public_beta["components"]["schemas"]["ErrorResponse"],
     )
+    (artifact_root / "openapi-summary.json").write_bytes(_canonical_json(summary_openapi))
     (artifact_root / "source-contract-bundle.schema.json").write_bytes(_canonical_json(schema))
     deploy_approval_schema = json.loads(DEPLOY_APPROVAL_SCHEMA.read_text(encoding="utf-8"))
     (artifact_root / "deploy-approval.schema.json").write_bytes(

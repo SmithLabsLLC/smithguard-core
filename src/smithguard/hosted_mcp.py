@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from copy import deepcopy
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import mcp_types as types
@@ -16,7 +18,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types.version import KNOWN_PROTOCOL_VERSIONS
 from pydantic import ValidationError
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from smithguard import __version__, summary_contract
@@ -24,13 +26,53 @@ from smithguard.bulletin_contract import MCP_INPUTS as BULLETIN_INPUTS
 from smithguard.identifiers import strict_json_loads
 
 MCP_PATH = "/mcp"
-MCP_TRANSPORT_METHODS = frozenset({"POST", "GET", "DELETE"})
+MCP_TRANSPORT_METHODS = frozenset({"POST", "GET", "DELETE", "OPTIONS"})
 MCP_MAX_REQUEST_BYTES = 16_384
 MCP_MAX_DOCUMENT_BYTES = 1_048_576
 MCP_MAX_RESPONSE_BYTES = 2_200_000
 MCP_CONCURRENCY = 16
 MCP_TIMEOUT_SECONDS = 12.0
 PUBLIC_SOURCE = "https://api.smithguard.io"
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_PORT_RE = (
+    r"(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])"
+)
+_ORIGIN_AUTHORITY_RE = re.compile(rf"^(?:\[::1\]|[A-Za-z0-9.-]+)(?::{_PORT_RE})?$")
+_ORIGIN_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+$|^[0-9A-Fa-f:]+$")
+MCP_CORS_PREFLIGHT_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers": (
+        "Accept, Content-Type, MCP-Protocol-Version, MCP-Method, MCP-Name"
+    ),
+    "Access-Control-Max-Age": "86400",
+}
+
+
+def valid_browser_origin(origin: str) -> bool:
+    """Allow RFC 6454 https origins and local loopback http origins; never log values."""
+    if not origin or len(origin) > 256 or not origin.isascii() or origin == "null":
+        return False
+    if any(ch.isspace() for ch in origin) or "://" not in origin:
+        return False
+    scheme, authority = origin.split("://", 1)
+    if not authority or not _ORIGIN_AUTHORITY_RE.fullmatch(authority):
+        return False
+    try:
+        parsed = urlsplit(origin)
+        port = parsed.port
+    except ValueError:
+        return False
+    host = parsed.hostname
+    if not host or not _ORIGIN_HOST_RE.fullmatch(host):
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    if scheme == "https":
+        return True
+    return scheme == "http" and host in _LOOPBACK_HOSTS
+
+
 TOOL_PATHS = {
     "assess_public_artifact": "/v1/artifacts/assess",
     "get_coverage": "/v1/coverage.json",
@@ -172,9 +214,11 @@ def _summary_definitions() -> list[types.Tool]:
             name=summary_contract.TOOL_NAME,
             description=(
                 "Read a compact service-issued report for one explicitly authorized exact public "
-                "npm/PyPI version. No files, private names, inventories or automatic follow-ups. "
+                "package version or container digest across SmithGuard's 17 supported ecosystems. "
+                "No files, private names, inventories or automatic follow-ups. "
                 "No client signature check runs. Evidence is advisory, never permission to act. "
-                "The derived report may persist in provider/T3 history; recheck later decisions. "
+                "The derived report may persist in provider and agent conversation history; "
+                "recheck later decisions. "
                 "Never fall back to a full assessment, raw tool or shell fetch."
             ),
             input_schema=deepcopy(summary_contract.INPUT),
@@ -262,14 +306,15 @@ class HostedMCP:
         # This service exports no telemetry and makes no server-to-client requests.
         self.server.middleware.clear()
         self.server.middleware.append(self._public_descriptors)
+        # Outer _respond enforces exact Host allowlist (421) and RFC 6454 Origin
+        # validation (403) before delegating to the SDK transport.
         self.protocol = self.server.streamable_http_app(
             streamable_http_path=self.path,
             json_response=True,
             stateless_http=True,
             max_request_body_size=MCP_MAX_REQUEST_BYTES,
             transport_security=TransportSecuritySettings(
-                allowed_hosts=sorted(hosts),
-                allowed_origins=sorted(self.origins),
+                enable_dns_rebinding_protection=False,
             ),
         )
 
@@ -388,9 +433,12 @@ class HostedMCP:
             return False
         allowed = {
             "initialize": {"protocolVersion", "capabilities", "clientInfo", "_meta"},
+            "tools/list": {"cursor", "_meta"},
             "tools/call": {"name", "arguments", "_meta"},
         }.get(method, {"_meta"})
         if set(params) - allowed:
+            return False
+        if method == "tools/list" and "cursor" in params and params["cursor"] is not None:
             return False
         version = headers.get("mcp-protocol-version")
         if version is not None and version not in KNOWN_PROTOCOL_VERSIONS:
@@ -407,6 +455,8 @@ class HostedMCP:
             if not isinstance(args, dict) or not self.validators[name].is_valid(args):
                 return False
             types.CallToolRequestParams.model_validate(params, by_name=False)
+        elif method == "tools/list":
+            types.PaginatedRequestParams.model_validate(params, by_name=False)
         else:
             types.RequestParams.model_validate(params, by_name=False)
         meta = params.get("_meta")
@@ -433,19 +483,29 @@ class HostedMCP:
         return True
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        allow_cors = False
+
         async def uncached_send(message):
             if message["type"] == "http.response.start":
-                message = {
-                    **message,
-                    "headers": [
-                        (key, value)
-                        for key, value in message.get("headers", [])
-                        if key.lower() != b"cache-control"
-                    ]
-                    + [(b"cache-control", b"no-store")],
-                }
+                headers = [
+                    (key, value)
+                    for key, value in message.get("headers", [])
+                    if key.lower() != b"cache-control"
+                ] + [(b"cache-control", b"no-store")]
+                if allow_cors and not any(
+                    key.lower() == b"access-control-allow-origin" for key, _value in headers
+                ):
+                    headers.append((b"access-control-allow-origin", b"*"))
+                message = {**message, "headers": headers}
             await send(message)
 
+        request = Request(scope, receive)
+        host_ok = request.headers.get("host") in self.hosts
+        origins = request.headers.getlist("origin")
+        origin_ok = len(origins) == 0 or (len(origins) == 1 and valid_browser_origin(origins[0]))
+        allow_cors = (
+            host_ok and origin_ok and (request.method in {"POST", "OPTIONS"} or bool(origins))
+        )
         await self._respond(scope, receive, uncached_send)
 
     async def _respond(self, scope: Any, receive: Any, send: Any) -> None:
@@ -454,12 +514,16 @@ class HostedMCP:
         if request.headers.get("host") not in self.hosts:
             await _rpc_error(421, -32600, "Invalid host")(scope, receive, send)
             return
-        origin = request.headers.get("origin")
-        if origin is not None and origin not in self.origins:
+        origins = request.headers.getlist("origin")
+        if len(origins) > 1 or (origins and not valid_browser_origin(origins[0])):
             await _rpc_error(403, -32600, "Invalid origin")(scope, receive, send)
             return
+        if request.method == "OPTIONS":
+            response = Response(status_code=204, headers=MCP_CORS_PREFLIGHT_HEADERS)
+            await response(scope, receive, send)
+            return
         if request.method != "POST":
-            response = JSONResponse({}, status_code=405, headers={"Allow": "POST"})
+            response = JSONResponse({}, status_code=405, headers={"Allow": "POST, OPTIONS"})
             await response(scope, receive, send)
             return
         if self.slots.locked():

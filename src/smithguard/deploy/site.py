@@ -22,6 +22,8 @@ PROVENANCE_PATH = "SITE-PROVENANCE.json"
 MANIFEST_PATH = "site/artifact-manifest.json"
 CONTRACT_PATH = "site/agents/smithguard-openapi.json"
 WHEEL_CONTRACT_PATH = "smithguard/generated_artifacts/openapi-public-beta.json"
+SUMMARY_CONTRACT_PATH = "site/agents/smithguard-summary-openapi.json"
+WHEEL_SUMMARY_CONTRACT_PATH = "smithguard/generated_artifacts/openapi-summary.json"
 MAX_SITE_FILES = 128
 MAX_SITE_MEMBER_BYTES = 4 * 1024 * 1024
 MAX_SITE_BYTES = 16 * 1024 * 1024
@@ -33,8 +35,10 @@ PUBLIC_PATHS = frozenset(
         "_headers",
         "_redirects",
         "agents/index.html",
+        "agents/tools/index.html",
         "agents/index.json",
         "agents/smithguard-openapi.json",
+        "agents/smithguard-summary-openapi.json",
         "assets/bulletins.js",
         "apple-touch-icon.png",
         "artifact-manifest.json",
@@ -56,6 +60,8 @@ PUBLIC_PATHS = frozenset(
 )
 OPTIONAL_PATHS = frozenset(
     {
+        "agents/tools/index.html",
+        "agents/smithguard-summary-openapi.json",
         "_headers",
         "_redirects",
         "security.txt",
@@ -115,7 +121,12 @@ def _digest(body: bytes) -> str:
     return hashlib.sha256(body).hexdigest()
 
 
-def verify_site_files(files: Mapping[str, bytes], *, contract_bytes: bytes) -> None:
+def verify_site_files(
+    files: Mapping[str, bytes],
+    *,
+    contract_bytes: bytes,
+    summary_contract_bytes: bytes | None = None,
+) -> None:
     """Accept legacy absence or a complete product; never accept partial presence."""
     selected = {
         path: body
@@ -156,6 +167,10 @@ def verify_site_files(files: Mapping[str, bytes], *, contract_bytes: bytes) -> N
         or selected[CONTRACT_PATH] != contract_bytes
     ):
         raise SiteError("product source or API-contract provenance differs")
+    if SUMMARY_CONTRACT_PATH in selected and (
+        summary_contract_bytes is None or selected[SUMMARY_CONTRACT_PATH] != summary_contract_bytes
+    ):
+        raise SiteError("product summary OpenAPI mirror differs from packaged contract")
     manifest = _document(selected[MANIFEST_PATH])
     if (
         set(manifest) != {"schema_version", "as_of", "profile", "canonical_url", "files"}

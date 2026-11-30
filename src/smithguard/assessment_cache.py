@@ -14,7 +14,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from smithguard.identifiers import canonical_json_bytes
+from smithguard.identifiers import canonical_json_bytes, parse_timestamp
+from smithguard.supplemental_store import GO_SOURCE, RUST_SOURCE, origin_fresh_until
 
 CACHE_MAX_AGE = timedelta(minutes=5)
 CACHE_MAX_ENTRIES = 10_000
@@ -53,6 +54,42 @@ def active_warning_expiry(response: dict[str, Any]) -> datetime | None:
         for warning in response.get("preliminary_warnings", ())
         if warning["state"] == "active"
     ]
+    return min(expiries) if expiries else None
+
+
+def origin_context_expiry(response: dict[str, Any]) -> datetime | None:
+    """Do not carry a cached fresh origin snapshot across its staleness age limit."""
+    expiries: list[datetime] = []
+    for lane in response.get("source_freshness") or ():
+        if not isinstance(lane, dict):
+            continue
+        if lane.get("source_id") not in {GO_SOURCE, RUST_SOURCE}:
+            continue
+        if lane.get("freshness_state") != "fresh":
+            continue
+        observed_raw = lane.get("last_success_at")
+        if not isinstance(observed_raw, str):
+            continue
+        try:
+            expiries.append(origin_fresh_until(parse_timestamp(observed_raw)))
+        except ValueError:
+            continue
+    for incident in response.get("incidents") or ():
+        if not isinstance(incident, dict):
+            continue
+        for report in incident.get("source_reports") or ():
+            if not isinstance(report, dict):
+                continue
+            origin = report.get("origin_context")
+            if not isinstance(origin, dict) or origin.get("state") != "fresh":
+                continue
+            observed_raw = origin.get("observed_at")
+            if not isinstance(observed_raw, str):
+                continue
+            try:
+                expiries.append(origin_fresh_until(parse_timestamp(observed_raw)))
+            except ValueError:
+                continue
     return min(expiries) if expiries else None
 
 
@@ -128,7 +165,12 @@ class AssessmentResponseCache:
         key = canonical_json_bytes(identity)
         payload = canonical_json_bytes(response)
         warning_expiry = active_warning_expiry(response)
-        expires_at = min(now + self.max_age, warning_expiry or now + self.max_age)
+        origin_expiry = origin_context_expiry(response)
+        expires_at = min(
+            now + self.max_age,
+            warning_expiry or now + self.max_age,
+            origin_expiry or now + self.max_age,
+        )
         with self._lock:
             if self._inflight.get(key) is not owner:
                 return

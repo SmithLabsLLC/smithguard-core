@@ -43,6 +43,7 @@ from smithguard.assessment_cache import (
     AssessmentResponseCache,
     active_warning_expiry,
     assessment_watermark,
+    origin_context_expiry,
 )
 from smithguard.assessment_summary import (
     SummaryRejected,
@@ -55,7 +56,12 @@ from smithguard.coverage import CoverageReportUnavailable
 from smithguard.emerging_leads import public_page as emerging_lead_page
 from smithguard.emerging_leads import publication_enabled
 from smithguard.feeds import SnapshotSigner
-from smithguard.hosted_mcp import MCP_PATH, MCP_TRANSPORT_METHODS, HostedMCP
+from smithguard.hosted_mcp import (
+    MCP_PATH,
+    MCP_TRANSPORT_METHODS,
+    HostedMCP,
+    valid_browser_origin,
+)
 from smithguard.operational_health import public_readiness
 from smithguard.service import NotFound, ServiceError, SmithGuardService
 from smithguard.snapshot_archive import SnapshotArchive
@@ -76,6 +82,8 @@ PUBLIC_BETA_ACTIVE_ROUTE_ALLOWLIST = frozenset(
         ("GET", "/healthz"),
         ("GET", "/readyz"),
         ("GET", "/openapi.json"),
+        ("GET", "/v1/openapi-summary.json"),
+        ("OPTIONS", "/v1/openapi-summary.json"),
         ("GET", "/v1/coverage.json"),
         ("GET", "/v1/emerging-leads.json"),
         ("GET", "/v1/public-key.json"),
@@ -88,8 +96,23 @@ PUBLIC_BETA_ACTIVE_ROUTE_ALLOWLIST = frozenset(
         ("POST", "/v1/artifacts/assess"),
         ("GET", "/v1/artifacts/assess"),
         ("POST", "/v1/artifacts/assessment-summary"),
+        ("OPTIONS", "/v1/artifacts/assessment-summary"),
     }
 )
+SUMMARY_CORS_PREFLIGHT_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Accept, Content-Type",
+    "Access-Control-Max-Age": "86400",
+    "Cache-Control": "no-store",
+}
+SUMMARY_OPENAPI_CORS_PREFLIGHT_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+    "Access-Control-Allow-Headers": "Accept",
+    "Access-Control-Max-Age": "86400",
+    "Cache-Control": "no-store",
+}
 # The short request fields, also accepted as query parameters on the GET form.
 ASSESSMENT_QUERY_FIELDS = frozenset({"ecosystem", "name", "version", "digest", "registry_host"})
 PUBLIC_BETA_ROUTE_ALLOWLIST = PUBLIC_BETA_ACTIVE_ROUTE_ALLOWLIST
@@ -99,6 +122,13 @@ PUBLIC_BETA_ROUTE_ALLOWLIST = PUBLIC_BETA_ACTIVE_ROUTE_ALLOWLIST
 def _openapi_bytes() -> bytes:
     """The generated contract, read once per process."""
     resource = files("smithguard.generated_artifacts").joinpath("openapi-public-beta.json")
+    return resource.read_bytes()
+
+
+@cache
+def _summary_openapi_bytes() -> bytes:
+    """The compact summary-only OpenAPI contract, read once per process."""
+    resource = files("smithguard.generated_artifacts").joinpath("openapi-summary.json")
     return resource.read_bytes()
 
 
@@ -164,6 +194,16 @@ COVERAGE_BUILD_SECONDS = 20.0
 COVERAGE_RETRY_SECONDS = 5.0
 
 
+def _response_expiry(document: dict[str, Any]) -> datetime | None:
+    """Earliest wall-time expiry of any active warning or fresh origin snapshot."""
+    expiries = [
+        value
+        for value in (active_warning_expiry(document), origin_context_expiry(document))
+        if value is not None
+    ]
+    return min(expiries) if expiries else None
+
+
 class UsageCounts:
     """Privacy-safe usage counts: route template, method and status only (no address,
     coordinate or query). A summary line per combination goes to the service log every
@@ -221,7 +261,10 @@ class UsageCounter:
             route = scope.get("route")
             template = getattr(route, "path", None) or "unmatched"
             self.usage.counts[(template, method, status[0])] += 1
-            if template in {"/v1/artifacts/assess", summary_contract.REST_PATH}:
+            if (
+                template in {"/v1/artifacts/assess", summary_contract.REST_PATH}
+                and method != "OPTIONS"
+            ):
                 elapsed = self.usage.pressure.clock() - started
                 processing = scope.get("smithguard_processing_started")
                 if not disconnected:
@@ -688,20 +731,43 @@ class _PublicAssessmentRuntime:
     async def assess_public_artifact_by_query(self, request: Request) -> Response:
         return await self._assess(request, query=True)
 
+    async def options_summary(self, request: Request) -> Response:
+        origins = request.headers.getlist("origin")
+        if len(origins) > 1 or (origins and not valid_browser_origin(origins[0])):
+            return JSONResponse(
+                summary_contract.error_document("invalid_origin"),
+                status_code=403,
+                headers={**self.response_headers, "Cache-Control": "no-store"},
+            )
+        return Response(
+            status_code=204,
+            headers={**self.response_headers, **SUMMARY_CORS_PREFLIGHT_HEADERS},
+        )
+
     async def assess_summary(self, request: Request) -> Response:
+        origins = request.headers.getlist("origin")
+        if len(origins) > 1 or (origins and not valid_browser_origin(origins[0])):
+            return JSONResponse(
+                summary_contract.error_document("invalid_origin"),
+                status_code=403,
+                headers={**self.response_headers, "Cache-Control": "no-store"},
+            )
+        cors = {"Access-Control-Allow-Origin": "*"}
         try:
             response = await self._assess(request, query=False, summary=True)
         except Exception:
             return JSONResponse(
                 summary_contract.error_document("service_unavailable", retryable=True),
                 status_code=503,
-                headers={**self.response_headers, "Cache-Control": "no-store"},
+                headers={**self.response_headers, **cors, "Cache-Control": "no-store"},
             )
         if response.status_code >= 400:
             error = json.loads(response.body).get("error", {})
+            raw_code = error.get("code")
+            code = "summary_limit_exceeded" if raw_code == "response_limit_exceeded" else raw_code
             return JSONResponse(
                 summary_contract.error_document(
-                    error.get("code"),
+                    code,
                     retryable=error.get("retryable", False),
                     retry_after=response.headers.get("retry-after"),
                 ),
@@ -711,8 +777,10 @@ class _PublicAssessmentRuntime:
                     for key, value in response.headers.items()
                     if key.lower() not in {"content-length", "content-type"}
                 }
+                | cors
                 | {"Cache-Control": "no-store"},
             )
+        response.headers.setdefault("Access-Control-Allow-Origin", "*")
         return response
 
     async def _assess(self, request: Request, *, query: bool, summary: bool = False) -> Response:
@@ -937,7 +1005,7 @@ class _PublicAssessmentRuntime:
                 )
                 if cached is not None:
                     projected = self.project_for_caller(cached, parsed_request, summary=summary)
-                    expiry = active_warning_expiry(projected)
+                    expiry = _response_expiry(projected)
                     if expiry is not None and self.local_clock() >= expiry:
                         continue
                     check_active()
@@ -945,6 +1013,8 @@ class _PublicAssessmentRuntime:
                         projected = project_summary(
                             projected, parsed_request["artifact"], now=self.local_clock()
                         )
+                    if expiry is not None and self.local_clock() >= expiry:
+                        continue
                     return JSONResponse(
                         projected,
                         headers={
@@ -985,15 +1055,20 @@ class _PublicAssessmentRuntime:
                 check_active()
                 with self.session_factory() as session:
                     before = assessment_watermark(session)
+                with self.session_factory() as session:
+                    session.execute(
+                        text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                    )
                     response = self.service.assess_public_artifact(session, document)
+                with self.session_factory() as session:
                     after = assessment_watermark(session)
-                    return response, before if before == after else None
+                return response, before if before == after else None
 
             while True:
                 result, result_watermark = await self.run_bounded(assess, deadline=deadline)
                 check_active()
                 result = self.project_for_caller(result, parsed_request, summary=summary)
-                expiry = active_warning_expiry(result)
+                expiry = _response_expiry(result)
                 if expiry is None or self.local_clock() < expiry:
                     break
 
@@ -1024,10 +1099,10 @@ class _PublicAssessmentRuntime:
                 await asyncio.shield(loop.run_in_executor(self.quota_executor, complete_quota))
                 quota_completed = True
             try:
-                # Quota I/O can span a warning expiry. Recompute within the same
-                # reservation/accounting result; never extend the warning's lifetime.
+                # Quota I/O can span a warning or source-freshness expiry. Recompute
+                # within the same reservation/accounting result; never extend expiry.
                 while (
-                    expiry := active_warning_expiry(result)
+                    expiry := _response_expiry(result)
                 ) is not None and self.local_clock() >= expiry:
                     result, result_watermark = await self.run_bounded(assess, deadline=deadline)
                     check_active()
@@ -1176,12 +1251,14 @@ def _register_public_routes(
                 "description": ("Evidence-first software supply-chain incident intelligence."),
                 "quick_start": {
                     "assess_artifact": "/v1/artifacts/assess",
+                    "assess_artifact_summary": summary_contract.REST_PATH,
                     "public_key": "/v1/public-key.json",
                     "coverage": "/v1/coverage.json",
                     "emerging_leads": "/v1/emerging-leads.json",
                     "bulletins": "/v1/bulletins.json",
                     "bulletin_status": "/v1/bulletin-status.json",
                     "openapi": "/openapi.json",
+                    "openapi_summary": summary_contract.OPENAPI_PATH,
                 },
                 "access": (
                     "Anonymous results are limited to the exact public package "
@@ -1302,6 +1379,48 @@ def _register_public_routes(
             headers={
                 **response_headers,
                 "Cache-Control": "public, max-age=3600",
+            },
+        )
+
+    @local.get(summary_contract.OPENAPI_PATH)
+    def summary_openapi(request: Request) -> Response:
+        origins = request.headers.getlist("origin")
+        if len(origins) > 1 or (origins and not valid_browser_origin(origins[0])):
+            return _error_response(
+                status_code=403,
+                code="invalid_origin",
+                message="request origin is not allowed",
+                retryable=False,
+                headers={**response_headers, "Vary": "Origin", "Cache-Control": "no-store"},
+            )
+        return Response(
+            _summary_openapi_bytes(),
+            media_type="application/json",
+            headers={
+                **response_headers,
+                "Access-Control-Allow-Origin": "*",
+                "Vary": "Origin",
+                "Cache-Control": "public, max-age=3600",
+            },
+        )
+
+    @local.options(summary_contract.OPENAPI_PATH)
+    def options_summary_openapi(request: Request) -> Response:
+        origins = request.headers.getlist("origin")
+        if len(origins) > 1 or (origins and not valid_browser_origin(origins[0])):
+            return _error_response(
+                status_code=403,
+                code="invalid_origin",
+                message="request origin is not allowed",
+                retryable=False,
+                headers={**response_headers, "Vary": "Origin", "Cache-Control": "no-store"},
+            )
+        return Response(
+            status_code=204,
+            headers={
+                **response_headers,
+                "Vary": "Origin",
+                **SUMMARY_OPENAPI_CORS_PREFLIGHT_HEADERS,
             },
         )
 
@@ -1490,6 +1609,7 @@ def create_public_beta_app(
     local.post("/v1/artifacts/assess")(runtime.assess_public_artifact)
     local.get("/v1/artifacts/assess")(runtime.assess_public_artifact_by_query)
     local.post(summary_contract.REST_PATH)(runtime.assess_summary)
+    local.options(summary_contract.REST_PATH)(runtime.options_summary)
 
     _register_public_routes(
         local,

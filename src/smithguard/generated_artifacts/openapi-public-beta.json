@@ -3404,7 +3404,11 @@
                         "contains": {
                           "properties": {
                             "source_id": {
-                              "const": "gbsec:source:openssf-malicious-packages"
+                              "enum": [
+                                "gbsec:source:go-vulnerability-database",
+                                "gbsec:source:openssf-malicious-packages",
+                                "gbsec:source:rustsec-advisory-database"
+                              ]
                             }
                           }
                         }
@@ -3432,14 +3436,631 @@
           },
           "artifact": {
             "additionalProperties": false,
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "npm"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "digest": {
+                      "type": "null"
+                    },
+                    "registry_host": {
+                      "enum": [
+                        "registry.npmjs.org"
+                      ]
+                    },
+                    "version": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "registry_host"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "pypi"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "digest": {
+                      "type": "null"
+                    },
+                    "registry_host": {
+                      "enum": [
+                        "pypi.org"
+                      ]
+                    },
+                    "version": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "not": {
+                        "anyOf": [
+                          {
+                            "pattern": "^(?:[Ll][Aa][Tt][Ee][Ss][Tt]|[Nn][Ee][Xx][Tt]|[Ss][Tt][Aa][Bb][Ll][Ee]|[Rr][Ee][Ll][Ee][Aa][Ss][Ee]|[Hh][Ee][Aa][Dd]|[Mm][Aa][Ii][Nn]|[Mm][Aa][Ss][Tt][Ee][Rr]|[Xx]|\\*)$"
+                          }
+                        ]
+                      },
+                      "pattern": "^[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]()]+$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "registry_host"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "github-actions"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "digest": {
+                      "type": "null"
+                    },
+                    "registry_host": {
+                      "enum": [
+                        "github.com"
+                      ]
+                    },
+                    "version": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "pattern": "^(?:v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?|[0-9a-fA-F]{40})$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "registry_host"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "go"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "digest": {
+                      "type": "null"
+                    },
+                    "registry_host": {
+                      "enum": [
+                        "proxy.golang.org"
+                      ]
+                    },
+                    "version": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "registry_host"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "rust"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "digest": {
+                      "type": "null"
+                    },
+                    "registry_host": {
+                      "enum": [
+                        "crates.io"
+                      ]
+                    },
+                    "version": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "registry_host"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "composer"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "digest": {
+                      "type": "null"
+                    },
+                    "registry_host": {
+                      "enum": [
+                        "repo.packagist.org"
+                      ]
+                    },
+                    "version": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "not": {
+                        "anyOf": [
+                          {
+                            "pattern": "^(?:[Ll][Aa][Tt][Ee][Ss][Tt]|[Nn][Ee][Xx][Tt]|[Ss][Tt][Aa][Bb][Ll][Ee]|[Rr][Ee][Ll][Ee][Aa][Ss][Ee]|[Hh][Ee][Aa][Dd]|[Mm][Aa][Ii][Nn]|[Mm][Aa][Ss][Tt][Ee][Rr]|[Xx]|\\*)$"
+                          },
+                          {
+                            "pattern": "^(?:[Dd][Ee][Vv]-|[^+]*-[Dd][Ee][Vv](?:\\+|$)|[^+]*(?:^|\\.)[Xx](?:\\.|\\+|$))"
+                          }
+                        ]
+                      },
+                      "pattern": "^[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]()]+$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "registry_host"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "erlang"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "digest": {
+                      "type": "null"
+                    },
+                    "registry_host": {
+                      "enum": [
+                        "hex.pm"
+                      ]
+                    },
+                    "version": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "registry_host"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "git"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "digest": {
+                      "type": "null"
+                    },
+                    "registry_host": {
+                      "enum": [
+                        "github.com"
+                      ]
+                    },
+                    "version": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "pattern": "^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?|refs/tags/(?!(?:[Ll][Aa][Tt][Ee][Ss][Tt]|[Nn][Ee][Xx][Tt]|[Ss][Tt][Aa][Bb][Ll][Ee]|[Rr][Ee][Ll][Ee][Aa][Ss][Ee]|[Hh][Ee][Aa][Dd]|[Mm][Aa][Ii][Nn]|[Mm][Aa][Ss][Tt][Ee][Rr]|[Xx]|\\*)$)(?!.*\\.lock(?:/|$))(?!\\.)[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]():@{}./\\\\?]+(?:\\.[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]():@{}./\\\\?]+)*(?:/(?!\\.)[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]():@{}./\\\\?]+(?:\\.[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]():@{}./\\\\?]+)*)*)$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "registry_host"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "maven"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "digest": {
+                      "type": "null"
+                    },
+                    "registry_host": {
+                      "enum": [
+                        "repo1.maven.org"
+                      ]
+                    },
+                    "version": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "not": {
+                        "anyOf": [
+                          {
+                            "pattern": "^(?:[Ll][Aa][Tt][Ee][Ss][Tt]|[Nn][Ee][Xx][Tt]|[Ss][Tt][Aa][Bb][Ll][Ee]|[Rr][Ee][Ll][Ee][Aa][Ss][Ee]|[Hh][Ee][Aa][Dd]|[Mm][Aa][Ii][Nn]|[Mm][Aa][Ss][Tt][Ee][Rr]|[Xx]|\\*)$"
+                          },
+                          {
+                            "pattern": "[Ss][Nn][Aa][Pp][Ss][Hh][Oo][Tt]$"
+                          }
+                        ]
+                      },
+                      "pattern": "^[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]()]+$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "registry_host"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "nuget"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "digest": {
+                      "type": "null"
+                    },
+                    "registry_host": {
+                      "enum": [
+                        "api.nuget.org"
+                      ]
+                    },
+                    "version": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "not": {
+                        "anyOf": [
+                          {
+                            "pattern": "^(?:[Ll][Aa][Tt][Ee][Ss][Tt]|[Nn][Ee][Xx][Tt]|[Ss][Tt][Aa][Bb][Ll][Ee]|[Rr][Ee][Ll][Ee][Aa][Ss][Ee]|[Hh][Ee][Aa][Dd]|[Mm][Aa][Ii][Nn]|[Mm][Aa][Ss][Tt][Ee][Rr]|[Xx]|\\*)$"
+                          }
+                        ]
+                      },
+                      "pattern": "^[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]()]+$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "registry_host"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "open-vsx"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "digest": {
+                      "type": "null"
+                    },
+                    "registry_host": {
+                      "enum": [
+                        "open-vsx.org"
+                      ]
+                    },
+                    "version": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "registry_host"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "pub"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "digest": {
+                      "type": "null"
+                    },
+                    "registry_host": {
+                      "enum": [
+                        "pub.dev"
+                      ]
+                    },
+                    "version": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "registry_host"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "rubygems"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "digest": {
+                      "type": "null"
+                    },
+                    "registry_host": {
+                      "enum": [
+                        "rubygems.org"
+                      ]
+                    },
+                    "version": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "not": {
+                        "anyOf": [
+                          {
+                            "pattern": "^(?:[Ll][Aa][Tt][Ee][Ss][Tt]|[Nn][Ee][Xx][Tt]|[Ss][Tt][Aa][Bb][Ll][Ee]|[Rr][Ee][Ll][Ee][Aa][Ss][Ee]|[Hh][Ee][Aa][Dd]|[Mm][Aa][Ii][Nn]|[Mm][Aa][Ss][Tt][Ee][Rr]|[Xx]|\\*)$"
+                          }
+                        ]
+                      },
+                      "pattern": "^[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]()]+$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "registry_host"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "swift"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "digest": {
+                      "type": "null"
+                    },
+                    "registry_host": {
+                      "enum": [
+                        "swiftpackageindex.com"
+                      ]
+                    },
+                    "version": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "registry_host"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "vscode"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "digest": {
+                      "type": "null"
+                    },
+                    "registry_host": {
+                      "enum": [
+                        "marketplace.visualstudio.com"
+                      ]
+                    },
+                    "version": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "registry_host"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "oci"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "digest": {
+                      "maxLength": 71,
+                      "minLength": 71,
+                      "pattern": "^sha256:[a-f0-9]{64}$",
+                      "type": "string"
+                    },
+                    "registry_host": {
+                      "enum": [
+                        "docker.io",
+                        "ghcr.io",
+                        "public.ecr.aws",
+                        "quay.io"
+                      ]
+                    },
+                    "version": {
+                      "anyOf": [
+                        {
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "registry_host",
+                    "digest"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "docker"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "digest": {
+                      "maxLength": 71,
+                      "minLength": 71,
+                      "pattern": "^sha256:[a-f0-9]{64}$",
+                      "type": "string"
+                    },
+                    "registry_host": {
+                      "enum": [
+                        "docker.io",
+                        "ghcr.io",
+                        "public.ecr.aws",
+                        "quay.io"
+                      ]
+                    },
+                    "version": {
+                      "anyOf": [
+                        {
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "registry_host",
+                    "digest"
+                  ]
+                }
+              }
+            ],
             "properties": {
               "digest": {
-                "type": "null"
+                "maxLength": 71,
+                "minLength": 71,
+                "pattern": "^sha256:[a-f0-9]{64}$",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "ecosystem": {
                 "enum": [
                   "npm",
-                  "pypi"
+                  "pypi",
+                  "github-actions",
+                  "oci",
+                  "docker",
+                  "go",
+                  "rust",
+                  "composer",
+                  "erlang",
+                  "git",
+                  "maven",
+                  "nuget",
+                  "open-vsx",
+                  "pub",
+                  "rubygems",
+                  "swift",
+                  "vscode"
                 ]
               },
               "name": {
@@ -3453,22 +4074,41 @@
               },
               "registry_host": {
                 "enum": [
+                  "api.nuget.org",
+                  "crates.io",
+                  "docker.io",
+                  "ghcr.io",
+                  "github.com",
+                  "hex.pm",
+                  "marketplace.visualstudio.com",
+                  "open-vsx.org",
+                  "proxy.golang.org",
+                  "pub.dev",
+                  "public.ecr.aws",
+                  "pypi.org",
+                  "quay.io",
                   "registry.npmjs.org",
-                  "pypi.org"
+                  "repo.packagist.org",
+                  "repo1.maven.org",
+                  "rubygems.org",
+                  "swiftpackageindex.com"
                 ]
               },
               "version": {
                 "maxLength": 200,
                 "minLength": 1,
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
               "ecosystem",
               "name",
               "version",
-              "registry_host",
               "digest",
+              "registry_host",
               "public_visibility"
             ],
             "type": "object"
@@ -3536,6 +4176,21 @@
                 "enum": [
                   "npm",
                   "pypi",
+                  "github-actions",
+                  "oci",
+                  "docker",
+                  "go",
+                  "rust",
+                  "composer",
+                  "erlang",
+                  "git",
+                  "maven",
+                  "nuget",
+                  "open-vsx",
+                  "pub",
+                  "rubygems",
+                  "swift",
+                  "vscode",
                   "unknown"
                 ]
               },
@@ -3583,7 +4238,7 @@
                   "items": {
                     "maxLength": 160,
                     "minLength": 1,
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]+$",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:+-]+$",
                     "type": "string"
                   },
                   "maxItems": 20,
@@ -3640,13 +4295,6 @@
                     "additionalProperties": false,
                     "allOf": [
                       {
-                        "else": {
-                          "not": {
-                            "required": [
-                              "source_attribution"
-                            ]
-                          }
-                        },
                         "if": {
                           "properties": {
                             "source_id": {
@@ -3655,9 +4303,180 @@
                           }
                         },
                         "then": {
+                          "properties": {
+                            "source_attribution": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "license": {
+                                  "const": "Apache-2.0"
+                                },
+                                "name": {
+                                  "const": "OpenSSF Malicious Packages"
+                                },
+                                "record_url": {
+                                  "maxLength": 4096,
+                                  "minLength": 1,
+                                  "pattern": "^https://github\\.com/ossf/malicious-packages/blob/[0-9a-f]{40}/osv/(?:malicious|withdrawn)/[A-Za-z0-9:@%+._/-]+/MAL-[0-9]{4}-[0-9]+\\.json$",
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "name",
+                                "license",
+                                "record_url"
+                              ],
+                              "type": "object"
+                            }
+                          },
                           "required": [
                             "source_attribution"
                           ]
+                        }
+                      },
+                      {
+                        "if": {
+                          "properties": {
+                            "source_id": {
+                              "const": "gbsec:source:go-vulnerability-database"
+                            }
+                          }
+                        },
+                        "then": {
+                          "properties": {
+                            "source_attribution": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "license": {
+                                  "const": "CC-BY-4.0"
+                                },
+                                "name": {
+                                  "const": "Go Vulnerability Database"
+                                },
+                                "record_url": {
+                                  "maxLength": 4096,
+                                  "minLength": 1,
+                                  "pattern": "^https://pkg\\.go\\.dev/vuln/GO-[0-9]{4}-[0-9]{4,}$",
+                                  "type": "string"
+                                },
+                                "review_status": {
+                                  "enum": [
+                                    "REVIEWED",
+                                    "UNREVIEWED"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "name",
+                                "license",
+                                "record_url",
+                                "review_status"
+                              ],
+                              "type": "object"
+                            }
+                          },
+                          "required": [
+                            "source_attribution"
+                          ]
+                        }
+                      },
+                      {
+                        "if": {
+                          "properties": {
+                            "source_id": {
+                              "const": "gbsec:source:rustsec-advisory-database"
+                            }
+                          }
+                        },
+                        "then": {
+                          "properties": {
+                            "source_attribution": {
+                              "additionalProperties": false,
+                              "allOf": [
+                                {
+                                  "else": {
+                                    "properties": {
+                                      "original_source_urls": {
+                                        "maxItems": 0
+                                      }
+                                    }
+                                  },
+                                  "if": {
+                                    "properties": {
+                                      "license": {
+                                        "const": "CC-BY-4.0"
+                                      }
+                                    }
+                                  },
+                                  "then": {
+                                    "properties": {
+                                      "original_source_urls": {
+                                        "minItems": 1
+                                      }
+                                    }
+                                  }
+                                }
+                              ],
+                              "properties": {
+                                "license": {
+                                  "enum": [
+                                    "CC0-1.0",
+                                    "CC-BY-4.0"
+                                  ]
+                                },
+                                "name": {
+                                  "const": "RustSec Advisory Database"
+                                },
+                                "original_source_urls": {
+                                  "items": {
+                                    "maxLength": 4096,
+                                    "minLength": 1,
+                                    "pattern": "^https://github\\.com/(?:advisories|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/security/advisories)/GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$",
+                                    "type": "string"
+                                  },
+                                  "maxItems": 4,
+                                  "type": "array"
+                                },
+                                "record_url": {
+                                  "maxLength": 4096,
+                                  "minLength": 1,
+                                  "pattern": "^https://github\\.com/RustSec/advisory-db/blob/[0-9a-f]{40}/(?:crates|rust)/RUSTSEC-[0-9]{4}-[0-9]{4}\\.json$",
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "name",
+                                "license",
+                                "record_url",
+                                "original_source_urls"
+                              ],
+                              "type": "object"
+                            }
+                          },
+                          "required": [
+                            "source_attribution"
+                          ]
+                        }
+                      },
+                      {
+                        "if": {
+                          "properties": {
+                            "source_id": {
+                              "not": {
+                                "enum": [
+                                  "gbsec:source:go-vulnerability-database",
+                                  "gbsec:source:openssf-malicious-packages",
+                                  "gbsec:source:rustsec-advisory-database"
+                                ]
+                              }
+                            }
+                          }
+                        },
+                        "then": {
+                          "not": {
+                            "required": [
+                              "source_attribution"
+                            ]
+                          }
                         }
                       }
                     ],
@@ -3681,7 +4500,7 @@
                             "fixed_version": {
                               "maxLength": 200,
                               "minLength": 1,
-                              "pattern": "^[A-Za-z0-9][A-Za-z0-9.!+_-]*$",
+                              "pattern": "^[A-Za-z0-9][A-Za-z0-9.!+_~-]*$",
                               "type": [
                                 "string",
                                 "null"
@@ -3690,7 +4509,7 @@
                             "introduced_version": {
                               "maxLength": 200,
                               "minLength": 1,
-                              "pattern": "^[A-Za-z0-9][A-Za-z0-9.!+_-]*$",
+                              "pattern": "^[A-Za-z0-9][A-Za-z0-9.!+_~-]*$",
                               "type": [
                                 "string",
                                 "null"
@@ -3796,7 +4615,7 @@
                             "version": {
                               "maxLength": 200,
                               "minLength": 1,
-                              "pattern": "^[A-Za-z0-9][A-Za-z0-9.!+_-]*$",
+                              "pattern": "^[A-Za-z0-9][A-Za-z0-9.!+_~-]*$",
                               "type": "string"
                             }
                           },
@@ -3812,27 +4631,123 @@
                         "type": "array"
                       },
                       "source_attribution": {
-                        "additionalProperties": false,
-                        "properties": {
-                          "license": {
-                            "const": "Apache-2.0"
+                        "oneOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "license": {
+                                "const": "Apache-2.0"
+                              },
+                              "name": {
+                                "const": "OpenSSF Malicious Packages"
+                              },
+                              "record_url": {
+                                "maxLength": 4096,
+                                "minLength": 1,
+                                "pattern": "^https://github\\.com/ossf/malicious-packages/blob/[0-9a-f]{40}/osv/(?:malicious|withdrawn)/[A-Za-z0-9:@%+._/-]+/MAL-[0-9]{4}-[0-9]+\\.json$",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "name",
+                              "license",
+                              "record_url"
+                            ],
+                            "type": "object"
                           },
-                          "name": {
-                            "const": "OpenSSF Malicious Packages"
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "license": {
+                                "const": "CC-BY-4.0"
+                              },
+                              "name": {
+                                "const": "Go Vulnerability Database"
+                              },
+                              "record_url": {
+                                "maxLength": 4096,
+                                "minLength": 1,
+                                "pattern": "^https://pkg\\.go\\.dev/vuln/GO-[0-9]{4}-[0-9]{4,}$",
+                                "type": "string"
+                              },
+                              "review_status": {
+                                "enum": [
+                                  "REVIEWED",
+                                  "UNREVIEWED"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "name",
+                              "license",
+                              "record_url",
+                              "review_status"
+                            ],
+                            "type": "object"
                           },
-                          "record_url": {
-                            "maxLength": 4096,
-                            "minLength": 1,
-                            "pattern": "^https://github\\.com/ossf/malicious-packages/blob/[0-9a-f]{40}/osv/(?:malicious|withdrawn)/[A-Za-z0-9:@%+._/-]+/MAL-[0-9]{4}-[0-9]+\\.json$",
-                            "type": "string"
+                          {
+                            "additionalProperties": false,
+                            "allOf": [
+                              {
+                                "else": {
+                                  "properties": {
+                                    "original_source_urls": {
+                                      "maxItems": 0
+                                    }
+                                  }
+                                },
+                                "if": {
+                                  "properties": {
+                                    "license": {
+                                      "const": "CC-BY-4.0"
+                                    }
+                                  }
+                                },
+                                "then": {
+                                  "properties": {
+                                    "original_source_urls": {
+                                      "minItems": 1
+                                    }
+                                  }
+                                }
+                              }
+                            ],
+                            "properties": {
+                              "license": {
+                                "enum": [
+                                  "CC0-1.0",
+                                  "CC-BY-4.0"
+                                ]
+                              },
+                              "name": {
+                                "const": "RustSec Advisory Database"
+                              },
+                              "original_source_urls": {
+                                "items": {
+                                  "maxLength": 4096,
+                                  "minLength": 1,
+                                  "pattern": "^https://github\\.com/(?:advisories|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/security/advisories)/GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$",
+                                  "type": "string"
+                                },
+                                "maxItems": 4,
+                                "type": "array"
+                              },
+                              "record_url": {
+                                "maxLength": 4096,
+                                "minLength": 1,
+                                "pattern": "^https://github\\.com/RustSec/advisory-db/blob/[0-9a-f]{40}/(?:crates|rust)/RUSTSEC-[0-9]{4}-[0-9]{4}\\.json$",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "name",
+                              "license",
+                              "record_url",
+                              "original_source_urls"
+                            ],
+                            "type": "object"
                           }
-                        },
-                        "required": [
-                          "name",
-                          "license",
-                          "record_url"
-                        ],
-                        "type": "object"
+                        ]
                       },
                       "source_context_state": {
                         "enum": [
@@ -3845,7 +4760,7 @@
                         "items": {
                           "maxLength": 200,
                           "minLength": 1,
-                          "pattern": "^[A-Za-z0-9][A-Za-z0-9.!+_-]*$",
+                          "pattern": "^[A-Za-z0-9][A-Za-z0-9.!+_~-]*$",
                           "type": "string"
                         },
                         "maxItems": 20,
@@ -3880,7 +4795,7 @@
                       "upstream_record_id": {
                         "maxLength": 160,
                         "minLength": 1,
-                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]+$",
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:+-]+$",
                         "type": "string"
                       }
                     },
@@ -4214,6 +5129,7 @@
               "code": {
                 "enum": [
                   "invalid_request",
+                  "invalid_origin",
                   "version_not_exact",
                   "unsupported_media_type",
                   "request_limit_exceeded",
@@ -4271,12 +5187,630 @@
       },
       "PublicArtifactSummaryRequest": {
         "additionalProperties": false,
-        "description": "One explicitly authorized exact public npm/PyPI version. No files, private names, inventory, ranges or moving tags. Publicness is caller-asserted.",
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "ecosystem": {
+                  "const": "npm"
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "digest"
+                ]
+              },
+              "properties": {
+                "registry_host": {
+                  "enum": [
+                    "registry.npmjs.org"
+                  ]
+                },
+                "version": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "version"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "ecosystem": {
+                  "const": "pypi"
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "digest"
+                ]
+              },
+              "properties": {
+                "registry_host": {
+                  "enum": [
+                    "pypi.org"
+                  ]
+                },
+                "version": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "not": {
+                    "anyOf": [
+                      {
+                        "pattern": "^(?:[Ll][Aa][Tt][Ee][Ss][Tt]|[Nn][Ee][Xx][Tt]|[Ss][Tt][Aa][Bb][Ll][Ee]|[Rr][Ee][Ll][Ee][Aa][Ss][Ee]|[Hh][Ee][Aa][Dd]|[Mm][Aa][Ii][Nn]|[Mm][Aa][Ss][Tt][Ee][Rr]|[Xx]|\\*)$"
+                      }
+                    ]
+                  },
+                  "pattern": "^[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]()]+$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "version"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "ecosystem": {
+                  "const": "github-actions"
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "digest"
+                ]
+              },
+              "properties": {
+                "registry_host": {
+                  "enum": [
+                    "github.com"
+                  ]
+                },
+                "version": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^(?:v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?|[0-9a-fA-F]{40})$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "version"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "ecosystem": {
+                  "const": "go"
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "digest"
+                ]
+              },
+              "properties": {
+                "registry_host": {
+                  "enum": [
+                    "proxy.golang.org"
+                  ]
+                },
+                "version": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "version"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "ecosystem": {
+                  "const": "rust"
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "digest"
+                ]
+              },
+              "properties": {
+                "registry_host": {
+                  "enum": [
+                    "crates.io"
+                  ]
+                },
+                "version": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "version"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "ecosystem": {
+                  "const": "composer"
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "digest"
+                ]
+              },
+              "properties": {
+                "registry_host": {
+                  "enum": [
+                    "repo.packagist.org"
+                  ]
+                },
+                "version": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "not": {
+                    "anyOf": [
+                      {
+                        "pattern": "^(?:[Ll][Aa][Tt][Ee][Ss][Tt]|[Nn][Ee][Xx][Tt]|[Ss][Tt][Aa][Bb][Ll][Ee]|[Rr][Ee][Ll][Ee][Aa][Ss][Ee]|[Hh][Ee][Aa][Dd]|[Mm][Aa][Ii][Nn]|[Mm][Aa][Ss][Tt][Ee][Rr]|[Xx]|\\*)$"
+                      },
+                      {
+                        "pattern": "^(?:[Dd][Ee][Vv]-|[^+]*-[Dd][Ee][Vv](?:\\+|$)|[^+]*(?:^|\\.)[Xx](?:\\.|\\+|$))"
+                      }
+                    ]
+                  },
+                  "pattern": "^[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]()]+$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "version"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "ecosystem": {
+                  "const": "erlang"
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "digest"
+                ]
+              },
+              "properties": {
+                "registry_host": {
+                  "enum": [
+                    "hex.pm"
+                  ]
+                },
+                "version": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "version"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "ecosystem": {
+                  "const": "git"
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "digest"
+                ]
+              },
+              "properties": {
+                "registry_host": {
+                  "enum": [
+                    "github.com"
+                  ]
+                },
+                "version": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?|refs/tags/(?!(?:[Ll][Aa][Tt][Ee][Ss][Tt]|[Nn][Ee][Xx][Tt]|[Ss][Tt][Aa][Bb][Ll][Ee]|[Rr][Ee][Ll][Ee][Aa][Ss][Ee]|[Hh][Ee][Aa][Dd]|[Mm][Aa][Ii][Nn]|[Mm][Aa][Ss][Tt][Ee][Rr]|[Xx]|\\*)$)(?!.*\\.lock(?:/|$))(?!\\.)[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]():@{}./\\\\?]+(?:\\.[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]():@{}./\\\\?]+)*(?:/(?!\\.)[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]():@{}./\\\\?]+(?:\\.[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]():@{}./\\\\?]+)*)*)$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "version"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "ecosystem": {
+                  "const": "maven"
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "digest"
+                ]
+              },
+              "properties": {
+                "registry_host": {
+                  "enum": [
+                    "repo1.maven.org"
+                  ]
+                },
+                "version": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "not": {
+                    "anyOf": [
+                      {
+                        "pattern": "^(?:[Ll][Aa][Tt][Ee][Ss][Tt]|[Nn][Ee][Xx][Tt]|[Ss][Tt][Aa][Bb][Ll][Ee]|[Rr][Ee][Ll][Ee][Aa][Ss][Ee]|[Hh][Ee][Aa][Dd]|[Mm][Aa][Ii][Nn]|[Mm][Aa][Ss][Tt][Ee][Rr]|[Xx]|\\*)$"
+                      },
+                      {
+                        "pattern": "[Ss][Nn][Aa][Pp][Ss][Hh][Oo][Tt]$"
+                      }
+                    ]
+                  },
+                  "pattern": "^[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]()]+$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "version"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "ecosystem": {
+                  "const": "nuget"
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "digest"
+                ]
+              },
+              "properties": {
+                "registry_host": {
+                  "enum": [
+                    "api.nuget.org"
+                  ]
+                },
+                "version": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "not": {
+                    "anyOf": [
+                      {
+                        "pattern": "^(?:[Ll][Aa][Tt][Ee][Ss][Tt]|[Nn][Ee][Xx][Tt]|[Ss][Tt][Aa][Bb][Ll][Ee]|[Rr][Ee][Ll][Ee][Aa][Ss][Ee]|[Hh][Ee][Aa][Dd]|[Mm][Aa][Ii][Nn]|[Mm][Aa][Ss][Tt][Ee][Rr]|[Xx]|\\*)$"
+                      }
+                    ]
+                  },
+                  "pattern": "^[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]()]+$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "version"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "ecosystem": {
+                  "const": "open-vsx"
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "digest"
+                ]
+              },
+              "properties": {
+                "registry_host": {
+                  "enum": [
+                    "open-vsx.org"
+                  ]
+                },
+                "version": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "version"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "ecosystem": {
+                  "const": "pub"
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "digest"
+                ]
+              },
+              "properties": {
+                "registry_host": {
+                  "enum": [
+                    "pub.dev"
+                  ]
+                },
+                "version": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "version"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "ecosystem": {
+                  "const": "rubygems"
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "digest"
+                ]
+              },
+              "properties": {
+                "registry_host": {
+                  "enum": [
+                    "rubygems.org"
+                  ]
+                },
+                "version": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "not": {
+                    "anyOf": [
+                      {
+                        "pattern": "^(?:[Ll][Aa][Tt][Ee][Ss][Tt]|[Nn][Ee][Xx][Tt]|[Ss][Tt][Aa][Bb][Ll][Ee]|[Rr][Ee][Ll][Ee][Aa][Ss][Ee]|[Hh][Ee][Aa][Dd]|[Mm][Aa][Ii][Nn]|[Mm][Aa][Ss][Tt][Ee][Rr]|[Xx]|\\*)$"
+                      }
+                    ]
+                  },
+                  "pattern": "^[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]()]+$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "version"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "ecosystem": {
+                  "const": "swift"
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "digest"
+                ]
+              },
+              "properties": {
+                "registry_host": {
+                  "enum": [
+                    "swiftpackageindex.com"
+                  ]
+                },
+                "version": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "version"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "ecosystem": {
+                  "const": "vscode"
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "digest"
+                ]
+              },
+              "properties": {
+                "registry_host": {
+                  "enum": [
+                    "marketplace.visualstudio.com"
+                  ]
+                },
+                "version": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "version"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "ecosystem": {
+                  "const": "oci"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "digest": {
+                  "maxLength": 71,
+                  "minLength": 71,
+                  "pattern": "^sha256:[a-f0-9]{64}$",
+                  "type": "string"
+                },
+                "registry_host": {
+                  "enum": [
+                    "docker.io",
+                    "ghcr.io",
+                    "public.ecr.aws",
+                    "quay.io"
+                  ]
+                },
+                "version": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "registry_host",
+                "digest"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "ecosystem": {
+                  "const": "docker"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "digest": {
+                  "maxLength": 71,
+                  "minLength": 71,
+                  "pattern": "^sha256:[a-f0-9]{64}$",
+                  "type": "string"
+                },
+                "registry_host": {
+                  "enum": [
+                    "docker.io",
+                    "ghcr.io",
+                    "public.ecr.aws",
+                    "quay.io"
+                  ]
+                },
+                "version": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^v?(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "registry_host",
+                "digest"
+              ]
+            }
+          }
+        ],
+        "description": "One explicitly authorized exact public coordinate across SmithGuard's 17 supported ecosystems. Packages require an exact version (no digest) and default registry_host to their public registry. Container images (oci, docker) require registry_host and an immutable sha256 digest, with an optional exact X.Y.Z tag as version. No files, private names, inventory, ranges or moving tags. Publicness is caller-asserted.",
         "properties": {
+          "digest": {
+            "maxLength": 71,
+            "minLength": 71,
+            "pattern": "^sha256:[a-f0-9]{64}$",
+            "type": "string"
+          },
           "ecosystem": {
             "enum": [
               "npm",
-              "pypi"
+              "pypi",
+              "github-actions",
+              "oci",
+              "docker",
+              "go",
+              "rust",
+              "composer",
+              "erlang",
+              "git",
+              "maven",
+              "nuget",
+              "open-vsx",
+              "pub",
+              "rubygems",
+              "swift",
+              "vscode"
             ]
           },
           "name": {
@@ -4287,20 +5821,37 @@
           },
           "registry_host": {
             "enum": [
+              "api.nuget.org",
+              "crates.io",
+              "docker.io",
+              "ghcr.io",
+              "github.com",
+              "hex.pm",
+              "marketplace.visualstudio.com",
+              "open-vsx.org",
+              "proxy.golang.org",
+              "pub.dev",
+              "public.ecr.aws",
+              "pypi.org",
+              "quay.io",
               "registry.npmjs.org",
-              "pypi.org"
+              "repo.packagist.org",
+              "repo1.maven.org",
+              "rubygems.org",
+              "swiftpackageindex.com"
             ]
           },
           "version": {
+            "description": "One exact published version. SemVer ecosystems (npm, go, rust, swift, erlang, vscode, open-vsx, pub) and optional container release tags require full X.Y.Z SemVer; github-actions requires full SemVer or a 40-hex commit; npm and pypi also apply strict runtime SemVer/PEP 440 parsing.",
             "maxLength": 200,
             "minLength": 1,
+            "pattern": "^[^\\x00-\\x20\\x7f\\s^~*<>=|,[\\]()]+$",
             "type": "string"
           }
         },
         "required": [
           "ecosystem",
-          "name",
-          "version"
+          "name"
         ],
         "type": "object"
       },
@@ -6149,6 +7700,7 @@
     },
     "/v1/artifacts/assessment-summary": {
       "post": {
+        "description": "Assess one user-selected exact public package version or container digest across 17 ecosystems. Returns a compact unsigned advisory summary (<=32 KB). Never send source code, lockfiles, private names or inventories.",
         "operationId": "assess_public_artifact_summary",
         "requestBody": {
           "content": {
@@ -6172,6 +7724,16 @@
             "description": "Bounded service-issued derived report; not client-verified."
           },
           "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicArtifactSummaryError"
+                }
+              }
+            },
+            "description": "Incomplete summary request; never a raw-response fallback."
+          },
+          "403": {
             "content": {
               "application/json": {
                 "schema": {
@@ -6273,7 +7835,7 @@
             "description": "Incomplete summary request; never a raw-response fallback. Origin proxy errors may use ErrorResponse."
           }
         },
-        "summary": "Read a compact, unsigned report for one exact public npm/PyPI version",
+        "summary": "Read a compact, unsigned report for one exact public package version or container digest",
         "x-smithguard-availability": "public_beta",
         "x-smithguard-limits": {
           "max_input_bytes": 8192,
@@ -6953,6 +8515,27 @@
         },
         "summary": "Source-attributed Emerging / Unverified leads",
         "x-smithguard-availability": "public_beta",
+        "x-smithguard-read-only": true
+      }
+    },
+    "/v1/openapi-summary.json": {
+      "get": {
+        "operationId": "get_summary_openapi",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Compact OpenAPI 3.1 JSON document for summary-only callers."
+          }
+        },
+        "summary": "Read the compact standalone OpenAPI 3.1 contract for Agent Summaries",
+        "x-smithguard-availability": "public_beta",
+        "x-smithguard-public-service-allowed": true,
         "x-smithguard-read-only": true
       }
     },

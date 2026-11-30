@@ -53,11 +53,17 @@ from smithguard.signals import (
     PreliminaryWarningError,
     matching_preliminary_warnings,
 )
+from smithguard.summary_contract import (
+    ACTION_COMMIT_PATTERN,
+    FULL_SEMVER_ECOSYSTEMS,
+    FULL_SEMVER_PATTERN,
+)
 from smithguard.supplemental_store import (
     GO_SOURCE,
     RUST_SOURCE,
     cve_context,
     origin_context_for_reports,
+    source_state,
 )
 from smithguard.version_order import is_exact_version
 
@@ -71,18 +77,9 @@ FLOATING_VERSIONS = frozenset(
 )
 # Ecosystems whose parser is strict enough to reject every non-exact spelling.
 STRICT_VERSION_ECOSYSTEMS = frozenset({"npm", "pypi"})
-FULL_SEMVER_ECOSYSTEMS = frozenset(
-    {"npm", "go", "rust", "swift", "erlang", "vscode", "open-vsx", "pub"}
-)
-# SemVer 2.0.0 syntax (optional "v" for Go): no empty identifiers, no leading zeros.
-_NUMBER = r"(?:0|[1-9][0-9]*)"
-_PRE_IDENTIFIER = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
-FULL_SEMVER = re.compile(
-    rf"^v?{_NUMBER}\.{_NUMBER}\.{_NUMBER}"
-    rf"(?:-{_PRE_IDENTIFIER}(?:\.{_PRE_IDENTIFIER})*)?"
-    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
-)
-ACTION_COMMIT = re.compile(r"^[0-9a-fA-F]{40}$")
+# SemVer 2.0.0 syntax (optional "v" for Go): shared with summary_contract.
+FULL_SEMVER = re.compile(FULL_SEMVER_PATTERN)
+ACTION_COMMIT = re.compile(ACTION_COMMIT_PATTERN)
 CONTAINER_ECOSYSTEMS = frozenset({"oci", "docker"})
 FRESH_STATES = frozenset({"fresh", "complete"})
 
@@ -136,7 +133,13 @@ def require_exact_version(ecosystem: str, version: str | None) -> None:
         return
     lowered = version.lower()
     if (
-        any(character in RANGE_CHARACTERS or character.isspace() for character in version)
+        any(
+            character in RANGE_CHARACTERS
+            or character.isspace()
+            or ord(character) < 0x20
+            or ord(character) == 0x7F
+            for character in version
+        )
         or lowered in FLOATING_VERSIONS
         or (ecosystem in STRICT_VERSION_ECOSYSTEMS and not is_exact_version(ecosystem, version))
         # SemVer registries publish full X.Y.Z versions; "1.2" is a requirement there.
@@ -926,6 +929,16 @@ class SmithGuardService:
         )
         lane = next(value for value in report.lanes if value.ecosystem == identity["ecosystem"])
         freshness = _relevant_sources(report.source_lanes, identity["ecosystem"])
+        origin_source = {"go": GO_SOURCE, "rust": RUST_SOURCE}.get(identity["ecosystem"])
+        if origin_source is not None and any(item.source_id == origin_source for item in freshness):
+            live_state, live_snapshot = source_state(session, origin_source, now=self._clock())
+            live_success = timestamp(live_snapshot.observed_at) if live_snapshot else None
+            freshness = tuple(
+                replace(item, freshness_state=live_state, last_success_at=live_success)
+                if item.source_id == origin_source
+                else item
+                for item in freshness
+            )
         cached_openssf = next(
             item for item in report.source_lanes if item.source_id == OPENSSF_SOURCE_ID
         )
@@ -1074,6 +1087,11 @@ class SmithGuardService:
             all_incidents
         )
         listed_reports = [r for i in projected_incidents for r in i["source_reports"]]
+        origin_catalog_events = {
+            (r["source_id"], r["upstream_record_id"]): r.get("catalog_event_id")
+            for r in listed_reports
+            if r["source_id"] in {RUST_SOURCE, GO_SOURCE}
+        }
         try:
             attach_catalog_context(session, listed_reports)
         except RequiredAttributionUnavailable as error:
@@ -1101,7 +1119,18 @@ class SmithGuardService:
         now = self._clock()
         origin_context, origin_fingerprint = origin_context_for_reports(
             session,
-            [report for incident in projected_incidents for report in incident["source_reports"]],
+            [
+                {
+                    **report,
+                    "_catalog_event_id": origin_catalog_events.get(
+                        (report["source_id"], report["upstream_record_id"])
+                    ),
+                }
+                if report["source_id"] in {RUST_SOURCE, GO_SOURCE}
+                else report
+                for incident in projected_incidents
+                for report in incident["source_reports"]
+            ],
             now=now,
         )
         for incident in projected_incidents:

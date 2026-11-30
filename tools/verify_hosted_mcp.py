@@ -23,6 +23,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from smithguard import summary_contract
 from smithguard.contracts.runtime import parse_contract
+from smithguard.supplemental_store import origin_fresh_until
 from tools.verification import canonical, exclusive_json, timestamp, verify_signature
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -85,7 +86,14 @@ class BoundedClient(httpx2.AsyncClient):
         self.seen = set()
         self.bulletin_identity = None
         self.target = API + summary_contract.MCP_PATH if summary else TARGET
-        self.paths = {summary_contract.TOOL_NAME: summary_contract.REST_PATH} if summary else PATHS
+        self.paths = (
+            {
+                summary_contract.TOOL_NAME: summary_contract.REST_PATH,
+                "get_summary_openapi": summary_contract.OPENAPI_PATH,
+            }
+            if summary
+            else PATHS
+        )
 
     async def send(self, request, **kwargs):
         allowed = {
@@ -103,7 +111,8 @@ class BoundedClient(httpx2.AsyncClient):
         if self.paths is PATHS and self.bulletin_identity is not None:
             allowed.add(API + PATHS["get_bulletin"].format(identity=self.bulletin_identity))
         require(str(request.url) in allowed, "target_refused")
-        require(request.method in {"GET", "POST"}, "method_refused")
+        allowed_methods = {"GET", "POST", "OPTIONS"} if self.paths is not PATHS else {"GET", "POST"}
+        require(request.method in allowed_methods, "method_refused")
         require(
             not any(k in request.headers for k in ("authorization", "cookie")),
             "authentication_refused",
@@ -113,7 +122,12 @@ class BoundedClient(httpx2.AsyncClient):
         body = await request.aread()
         require(len(body) <= 16_384, "request_size_exceeded")
         identity = hashlib.sha256(
-            request.method.encode() + str(request.url).encode() + body
+            request.method.encode()
+            + str(request.url).encode()
+            + b"\0"
+            + request.headers.get("origin", "").encode()
+            + b"\0"
+            + body
         ).hexdigest()
         require(identity not in self.seen, "request_replay_refused")
         self.seen.add(identity)
@@ -139,6 +153,17 @@ class BoundedClient(httpx2.AsyncClient):
                 ):
                     require(
                         response.headers.get("cache-control") == "no-store", "response_cache_policy"
+                    )
+                if (
+                    self.paths is not PATHS
+                    and request.url.path == summary_contract.MCP_PATH
+                    and response.status_code in {200, 202}
+                    and request.headers.get("origin") == "https://chatgpt.com"
+                ):
+                    require(
+                        response.headers.get("access-control-allow-origin") == "*"
+                        and "access-control-allow-credentials" not in response.headers,
+                        "summary_mcp_cors_missing",
                     )
                 async for chunk in response.aiter_bytes():
                     require(len(raw) + len(chunk) <= MAX_RESPONSE, "response_size_exceeded")
@@ -470,12 +495,46 @@ async def run_suite(client, report):
     report["status"] = "pass"
 
 
-SUMMARY_COORDINATE = {
-    "ecosystem": "pypi",
-    "name": "django",
-    "version": "2.2.17",
-    "registry_host": "pypi.org",
-}
+SUMMARY_COORDINATES = (
+    (
+        "pypi",
+        {
+            "ecosystem": "pypi",
+            "name": "django",
+            "version": "2.2.17",
+            "registry_host": "pypi.org",
+        },
+    ),
+    (
+        "go",
+        {
+            "ecosystem": "go",
+            "name": "golang.org/x/text",
+            "version": "0.3.7",
+            "registry_host": "proxy.golang.org",
+        },
+    ),
+    (
+        "rust",
+        {
+            "ecosystem": "rust",
+            "name": "hyper",
+            "version": "0.14.0",
+            "registry_host": "crates.io",
+        },
+    ),
+    (
+        "oci",
+        {
+            "ecosystem": "oci",
+            "registry_host": "docker.io",
+            "name": "library/alpine",
+            "digest": "sha256:6457d53fb065d6f250e1504b9bc42d5b6c65941d57532c072d929dd0628977d0",
+            "version": "3.19.0",
+        },
+    ),
+)
+SUMMARY_COORDINATE = SUMMARY_COORDINATES[0][1]
 
 
 def validate_summary_document(document, args):
@@ -497,10 +556,19 @@ def validate_summary_document(document, args):
         abs((utc_now() - generated).total_seconds()) <= TOTAL_SECONDS,
         "summary_generation_clock_invalid",
     )
+    updated = timestamp(document["assessment"]["updated_at"])
+    expected_valid_until = updated + timedelta(seconds=summary_contract.MAX_AGE_SECONDS)
+    for lane in document.get("source_freshness", ()):
+        if (
+            lane.get("source_id") in {summary_contract.GO_VULNDB, summary_contract.RUSTSEC}
+            and lane.get("freshness_state") in {"fresh", "complete"}
+            and isinstance(lane.get("last_success_at"), str)
+        ):
+            lane_expiry = origin_fresh_until(timestamp(lane["last_success_at"]))
+            if lane_expiry > updated:
+                expected_valid_until = min(expected_valid_until, lane_expiry)
     require(
-        timestamp(document["valid_until"])
-        == timestamp(document["assessment"]["updated_at"])
-        + timedelta(seconds=summary_contract.MAX_AGE_SECONDS),
+        timestamp(document["valid_until"]) == expected_valid_until,
         "summary_expiry_changed",
     )
     if document["assessment_freshness"] == "stale":
@@ -526,18 +594,22 @@ def validate_summary_result(result, args):
     return document
 
 
-async def run_summary_suite(client, report):
+async def run_summary_suite(client, report, *, require_attribution: bool = False):
     """One fixed summary case; no full-assessment/coverage/key fallback."""
     require(client.target == API + summary_contract.MCP_PATH, "summary_profile_required")
+    client.headers["Origin"] = "https://chatgpt.com"
     async with asyncio.timeout(TOTAL_SECONDS):
         async with Client(
             streamable_http_client(client.target, http_client=client, terminate_on_close=False),
-            mode="legacy",
+            mode="auto",
             cache=None,
             read_timeout_seconds=REQUEST_SECONDS,
             input_required_max_rounds=0,
         ) as session:
-            require(session.protocol_version == "2025-11-25", "protocol_version_changed")
+            require(
+                session.protocol_version in {"2025-11-25", "2026-07-28"},
+                "protocol_version_changed",
+            )
             capabilities = session.server_capabilities.model_dump(by_alias=True, exclude_none=True)
             require(
                 "tools" in capabilities
@@ -570,34 +642,161 @@ async def run_summary_suite(client, report):
                 "summary_tool_authority_changed",
             )
             report["checks"].append({"name": "summary_only_catalog", "status": "pass", "count": 1})
-            response = await client.post(API + summary_contract.REST_PATH, json=SUMMARY_COORDINATE)
-            require(response.status_code == 200, "summary_rest_unavailable")
-            rest = validate_summary_document(response.json(), SUMMARY_COORDINATE)
-            result = await session.call_tool(summary_contract.TOOL_NAME, SUMMARY_COORDINATE)
-            document = validate_summary_result(result, SUMMARY_COORDINATE)
-            first, second = deepcopy(rest), deepcopy(document)
-            require(
-                abs(
-                    (
-                        timestamp(first.pop("generated_at")) - timestamp(second.pop("generated_at"))
-                    ).total_seconds()
+            for preflight_path, req_method, req_headers in (
+                (
+                    summary_contract.MCP_PATH,
+                    "POST",
+                    "content-type, accept, mcp-protocol-version, mcp-method, mcp-name",
+                ),
+                (summary_contract.REST_PATH, "POST", "content-type, accept"),
+                (summary_contract.OPENAPI_PATH, "GET", "accept"),
+            ):
+                preflight = await client.options(
+                    API + preflight_path,
+                    headers={
+                        "Origin": "https://chatgpt.com",
+                        "Access-Control-Request-Method": req_method,
+                        "Access-Control-Request-Headers": req_headers,
+                    },
                 )
-                <= 30,
-                "summary_request_clock_difference",
+                allowed_headers = {
+                    h.strip().lower()
+                    for h in (preflight.headers.get("access-control-allow-headers") or "").split(
+                        ","
+                    )
+                    if h.strip()
+                }
+                requested_headers = {h.strip().lower() for h in req_headers.split(",") if h.strip()}
+                require(
+                    preflight.status_code == 204
+                    and preflight.headers.get("access-control-allow-origin") == "*"
+                    and "access-control-allow-credentials" not in preflight.headers
+                    and req_method in (preflight.headers.get("access-control-allow-methods") or "")
+                    and requested_headers.issubset(allowed_headers)
+                    and preflight.headers.get("cache-control") == "no-store",
+                    "summary_cors_preflight_failed",
+                )
+            for bad_origin in ("null", "http://evil.example"):
+                denied_mcp = await client.post(
+                    API + summary_contract.MCP_PATH,
+                    json={"jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {}},
+                    headers={"Origin": bad_origin},
+                )
+                require(
+                    denied_mcp.status_code == 403
+                    and "access-control-allow-origin" not in denied_mcp.headers,
+                    "summary_mcp_origin_not_rejected",
+                )
+                denied_oas = await client.get(
+                    API + summary_contract.OPENAPI_PATH, headers={"Origin": bad_origin}
+                )
+                require(
+                    denied_oas.status_code == 403
+                    and "access-control-allow-origin" not in denied_oas.headers,
+                    "summary_openapi_origin_not_rejected",
+                )
+                denied_rest = await client.post(
+                    API + summary_contract.REST_PATH,
+                    json=SUMMARY_COORDINATES[0][1],
+                    headers={"Origin": bad_origin},
+                )
+                require(
+                    denied_rest.status_code == 403
+                    and "access-control-allow-origin" not in denied_rest.headers,
+                    "summary_rest_origin_not_rejected",
+                )
+            oas_response = await client.get(
+                API + summary_contract.OPENAPI_PATH, headers={"Origin": "https://chatgpt.com"}
             )
-            require(first == second, "summary_rest_parity_failed")
+            require(
+                oas_response.status_code == 200
+                and oas_response.headers.get("access-control-allow-origin") == "*"
+                and "access-control-allow-credentials" not in oas_response.headers
+                and "origin" in (oas_response.headers.get("vary") or "").lower(),
+                "summary_openapi_unavailable",
+            )
+            oas = oas_response.json()
+            expected_oas = json.loads(
+                (ROOT / "src/smithguard/generated_artifacts/openapi-summary.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            require(
+                oas == expected_oas
+                and list(oas.get("paths", {})) == [summary_contract.REST_PATH]
+                and len(oas["paths"][summary_contract.REST_PATH]["post"].get("description", ""))
+                <= 300,
+                "summary_openapi_invalid",
+            )
             report["checks"].append(
                 {
-                    "name": "summary_rest_mcp_parity",
+                    "name": "summary_cors_and_compact_openapi",
                     "status": "pass",
-                    "parity": "exact_except_validated_generated_at",
-                    "summary_sha256": hashlib.sha256(canonical(document)).hexdigest(),
-                    "check_state": document["check_state"],
-                    "result": document["result"],
-                    "client_signature_verified": False,
-                    "action_authorized": False,
+                    "openapi_bytes": len(oas_response.content),
+                    "openapi_matches_reviewed_contract": True,
                 }
             )
+            for label, coordinate in SUMMARY_COORDINATES:
+                response = await client.post(
+                    API + summary_contract.REST_PATH,
+                    json=coordinate,
+                    headers={"Origin": "https://chatgpt.com"},
+                )
+                require(
+                    response.status_code == 200
+                    and response.headers.get("access-control-allow-origin") == "*"
+                    and "access-control-allow-credentials" not in response.headers,
+                    "summary_rest_unavailable",
+                )
+                rest = validate_summary_document(response.json(), coordinate)
+                result = await session.call_tool(summary_contract.TOOL_NAME, coordinate)
+                document = validate_summary_result(result, coordinate)
+                first, second = deepcopy(rest), deepcopy(document)
+                require(
+                    abs(
+                        (
+                            timestamp(first.pop("generated_at"))
+                            - timestamp(second.pop("generated_at"))
+                        ).total_seconds()
+                    )
+                    <= 30,
+                    "summary_request_clock_difference",
+                )
+                require(first == second, "summary_rest_parity_failed")
+                attributed_sources = sorted(
+                    {
+                        row["source_id"]
+                        for inc in document["incidents"]
+                        for row in inc["source_reports"]
+                        if "source_attribution" in row
+                    }
+                )
+                expected_source = {
+                    "go": summary_contract.GO_VULNDB,
+                    "rust": summary_contract.RUSTSEC,
+                }.get(label)
+                if require_attribution and expected_source is not None:
+                    require(
+                        expected_source in attributed_sources
+                        and document["summary_schema_version"]
+                        == summary_contract.ATTRIBUTED_VERSION,
+                        f"summary_missing_expected_attribution_{label}",
+                    )
+                report["checks"].append(
+                    {
+                        "name": f"summary_rest_mcp_parity_{label}",
+                        "status": "pass",
+                        "ecosystem": coordinate["ecosystem"],
+                        "summary_schema_version": document["summary_schema_version"],
+                        "attributed_sources": attributed_sources,
+                        "parity": "exact_except_validated_generated_at",
+                        "summary_sha256": hashlib.sha256(canonical(document)).hexdigest(),
+                        "check_state": document["check_state"],
+                        "result": document["result"],
+                        "client_signature_verified": False,
+                        "action_authorized": False,
+                    }
+                )
     report["status"] = "pass"
 
 
@@ -642,7 +841,7 @@ def main():
         "target": API + summary_contract.MCP_PATH if args.summary else TARGET,
         "verifier_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "fixed_cases_sha256": hashlib.sha256(
-            canonical(SUMMARY_COORDINATE if args.summary else CASES)
+            canonical(SUMMARY_COORDINATES if args.summary else CASES)
         ).hexdigest(),
         "official_mcp_sdk_version": version("mcp"),
         "started_at": utc_now().isoformat(),
@@ -674,7 +873,9 @@ def main():
         ) as client:
             try:
                 await (
-                    run_summary_suite(client, report) if args.summary else run_suite(client, report)
+                    run_summary_suite(client, report, require_attribution=True)
+                    if args.summary
+                    else run_suite(client, report)
                 )
             finally:
                 report["requests"] = client.requests

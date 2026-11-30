@@ -95,7 +95,8 @@ def test_startup_failure_keeps_browser_error_readable(database):
         ("OPTIONS", "/v1/artifacts/assess"),
         ("GET", "/v1/coverage.json"),
         ("GET", "/openapi.json"),
-        ("GET", "/mcp"),
+        ("GET", "/v1/public-key.json"),
+        ("GET", "/v1/emerging-leads.json"),
         ("GET", "/v1/artifacts/assess/"),
     ],
 )

@@ -43,6 +43,16 @@ class SyntheticAPI(BaseHTTPRequestHandler):
     def do_POST(self):
         self.respond()
 
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "POST, GET, HEAD, OPTIONS")
+        self.send_header(
+            "Access-Control-Allow-Headers", "Accept, Content-Type, MCP-Protocol-Version"
+        )
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
     def respond(self):
         size = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(size)
@@ -182,8 +192,12 @@ def test_hosted_mcp_has_exact_post_route_and_trusted_origin_identity(path):
             assert status == 200 and result["path"] == path and result["method"] == "POST"
             assert result["host"] == "api.smithguard.io"
             assert result["forwarded_for"].startswith("192.0.2.")
-            for method in ("GET", "HEAD", "DELETE", "PUT", "OPTIONS"):
+            for method in ("GET", "HEAD", "DELETE", "PUT"):
                 assert active.request(host, path, method)[0] == 405
+            opt_status, opt_headers, _ = active.request(
+                host, path, "OPTIONS", headers={"Origin": "https://chatgpt.com"}
+            )
+            assert opt_status == 204 and opt_headers.get("Access-Control-Allow-Origin") == "*"
         assert active.request(API_HOSTS[0], path, "POST", b"x" * 16385)[0] == 413
 
 
@@ -217,3 +231,313 @@ def test_mcp_and_assessment_share_the_same_per_address_fuse():
             for i in range(50)
         ]
         assert statuses.count(200) == 21 and statuses.count(429) == 29
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_summary_and_mcp_browser_preflight_and_proxy_error_cors_in_both_nginx_configs(legacy):
+    with origin(legacy=legacy) as running:
+        for path, req_method in (
+            ("/mcp", "POST"),
+            ("/mcp/summaries", "POST"),
+            ("/v1/artifacts/assessment-summary", "POST"),
+            ("/v1/openapi-summary.json", "GET"),
+        ):
+            status, headers, _ = running.request(
+                API_HOSTS[0],
+                path,
+                "OPTIONS",
+                headers={
+                    "Origin": "https://chatgpt.com",
+                    "Access-Control-Request-Method": req_method,
+                    "Access-Control-Request-Headers": "content-type, accept, mcp-protocol-version",
+                },
+            )
+            assert status == 204
+            assert headers.get("Access-Control-Allow-Origin") == "*"
+            assert req_method in (headers.get("Access-Control-Allow-Methods") or "")
+            assert (
+                "mcp-protocol-version"
+                in (headers.get("Access-Control-Allow-Headers") or "").lower()
+            )
+            assert headers.get("Cache-Control") == "no-store"
+        for path in ("/mcp", "/mcp/summaries", "/v1/artifacts/assessment-summary"):
+            for ok_origin in (
+                "https://chatgpt.com",
+                "https://[::1]:8443",
+                "http://LOCALHOST:8443",
+                "https://" + "a" * 244 + ".com",
+                "https://example.com:1",
+                "https://example.com:65535",
+                "http://localhost:1",
+                "http://localhost:65535",
+            ):
+                s_ok, h_ok, _ = running.request(
+                    API_HOSTS[0], path, "POST", b"x" * 16385, headers={"Origin": ok_origin}
+                )
+                assert (
+                    s_ok == 413
+                    and h_ok.get("Access-Control-Allow-Origin") == "*"
+                    and h_ok.get("Vary") == "Origin"
+                    and h_ok.get("Cache-Control") == "no-store"
+                )
+            for bad_origin in (
+                "http://evil.example",
+                "https://example.com:",
+                "http://localhost:",
+                "https://bad_host.example",
+                "https://bad!host.example",
+                "https://[::::]",
+                "https://[2001:db8:::1]",
+                "https://" + "a" * 245 + ".com",
+                "https://example.com:0",
+                "https://example.com:65536",
+                "https://example.com:99999",
+                "http://localhost:0",
+                "http://localhost:65536",
+            ):
+                s_bad, h_bad, _ = running.request(
+                    API_HOSTS[0], path, "POST", b"x" * 16385, headers={"Origin": bad_origin}
+                )
+                assert (
+                    s_bad == 413
+                    and "Access-Control-Allow-Origin" not in h_bad
+                    and h_bad.get("Vary") == "Origin"
+                    and h_bad.get("Cache-Control") == "no-store"
+                )
+        for path in ("/mcp", "/mcp/summaries"):
+            s_get, h_get, _ = running.request(
+                API_HOSTS[0], path, "GET", headers={"Origin": "https://claude.ai"}
+            )
+            assert (
+                s_get == 405
+                and h_get.get("Access-Control-Allow-Origin") == "*"
+                and h_get.get("Vary") == "Origin"
+                and h_get.get("Cache-Control") == "no-store"
+            )
+            s_no_origin, h_no_origin, _ = running.request(API_HOSTS[0], path, "GET")
+            assert (
+                s_no_origin == 405
+                and "Access-Control-Allow-Origin" not in h_no_origin
+                and h_no_origin.get("Vary") == "Origin"
+                and h_no_origin.get("Cache-Control") == "no-store"
+            )
+            s_bad, h_bad, _ = running.request(API_HOSTS[0], path, "GET", headers={"Origin": "null"})
+            assert (
+                s_bad == 405
+                and "Access-Control-Allow-Origin" not in h_bad
+                and h_bad.get("Vary") == "Origin"
+                and h_bad.get("Cache-Control") == "no-store"
+            )
+            s_put, h_put, _ = running.request(
+                API_HOSTS[0], path, "PUT", b"{}", headers={"Origin": "https://chatgpt.com"}
+            )
+            assert (
+                s_put == 405
+                and "Access-Control-Allow-Origin" not in h_put
+                and h_put.get("Vary") == "Origin"
+                and h_put.get("Cache-Control") == "no-store"
+            )
+    with origin(legacy=legacy, unavailable_api=True) as down:
+        for path, method in (
+            ("/mcp/summaries", "POST"),
+            ("/v1/artifacts/assessment-summary", "POST"),
+            ("/v1/openapi-summary.json", "GET"),
+            ("/v1/openapi-summary.json", "HEAD"),
+        ):
+            s_down, h_down, _ = down.request(
+                API_HOSTS[0],
+                path,
+                method,
+                b"{}" if method == "POST" else None,
+                headers={"Origin": "https://chatgpt.com"},
+            )
+            assert (
+                s_down in {502, 503, 504}
+                and h_down.get("Access-Control-Allow-Origin") == "*"
+                and h_down.get("Vary") == "Origin"
+                and h_down.get("Cache-Control") == "no-store"
+            )
+            s_bad, h_bad, _ = down.request(
+                API_HOSTS[0],
+                path,
+                method,
+                b"{}" if method == "POST" else None,
+                headers={"Origin": "http://evil.example"},
+            )
+            assert (
+                s_bad in {502, 503, 504}
+                and "Access-Control-Allow-Origin" not in h_bad
+                and h_bad.get("Vary") == "Origin"
+                and h_bad.get("Cache-Control") == "no-store"
+            )
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_real_app_behind_nginx_handles_route_specific_preflights_and_modern_2026_07_28_mcp(
+    database, legacy
+):
+    import mcp_types as types
+    import uvicorn
+
+    from smithguard import summary_contract
+    from tests.test_service_api import _public_client
+
+    nginx_bin = shutil.which("nginx")
+    assert nginx_bin, "Install Nginx for real-app origin tests"
+    with tempfile.TemporaryDirectory(prefix="sg-real-origin-") as directory:
+        root = Path(directory)
+        release = root / "release"
+        (release / "site").mkdir(parents=True)
+        (release / "site/index.html").write_text("Synthetic public origin fixture")
+        (root / "current").symlink_to(release, target_is_directory=True)
+        conf = (ROOT / "deploy/nginx/smithguard.conf" if legacy else CANDIDATE).read_text()
+        conf = conf.replace("/run/smithguard-origin/nginx.sock", str(root / "o.sock"))
+        conf = conf.replace("/run/smithguard-api/api.sock", str(root / "a.sock"))
+        conf = conf.replace("/opt/SmithGuard/current", str(root / "current"))
+        config = root / "nginx.conf"
+        config.write_text(
+            "daemon off; master_process off;\n"
+            f"pid {root}/pid; error_log {root}/error.log;\n"
+            "events {}\nhttp {\n"
+            f"client_body_temp_path {root}/body; proxy_temp_path {root}/proxy;\n"
+            f"fastcgi_temp_path {root}/fastcgi; uwsgi_temp_path {root}/uwsgi;\n"
+            f"scgi_temp_path {root}/scgi;\n{conf}\n}}\n"
+        )
+        app = _public_client(database).app
+        uv_cfg = uvicorn.Config(app, uds=str(root / "a.sock"), log_level="error")
+        server = uvicorn.Server(uv_cfg)
+        uv_thread = threading.Thread(target=server.run, daemon=True)
+        uv_thread.start()
+        deadline = time.monotonic() + 10
+        while not (root / "a.sock").exists() or not server.started:
+            assert time.monotonic() < deadline, "uvicorn startup deadline"
+            time.sleep(0.02)
+        process = subprocess.Popen([nginx_bin, "-e", "stderr", "-p", str(root), "-c", str(config)])
+        try:
+            deadline = time.monotonic() + 5
+            while not (root / "o.sock").exists():
+                assert process.poll() is None, (root / "error.log").read_text()
+                assert time.monotonic() < deadline, "Nginx startup deadline"
+                time.sleep(0.02)
+            client = Origin(root, release / "site")
+            deadline = time.monotonic() + 5
+            while client.request(API_HOSTS[0], "/v1/coverage.json", "GET")[0] != 200:
+                assert time.monotonic() < deadline, "app coverage readiness deadline"
+                time.sleep(0.05)
+            for path, req_method, expect_headers in (
+                (
+                    summary_contract.MCP_PATH,
+                    "POST",
+                    {"accept", "content-type", "mcp-protocol-version", "mcp-method", "mcp-name"},
+                ),
+                (summary_contract.REST_PATH, "POST", {"accept", "content-type"}),
+                (summary_contract.OPENAPI_PATH, "GET", {"accept"}),
+            ):
+                s, raw_h, _ = client.request(
+                    API_HOSTS[0],
+                    path,
+                    "OPTIONS",
+                    headers={
+                        "Origin": "https://chatgpt.com",
+                        "Access-Control-Request-Method": req_method,
+                    },
+                )
+                h = {k.lower(): v for k, v in raw_h.items()}
+                allowed = {x.strip().lower() for x in h["access-control-allow-headers"].split(",")}
+                assert s == 204 and h["access-control-allow-origin"] == "*"
+                assert allowed == expect_headers
+            modern_meta = {
+                types.PROTOCOL_VERSION_META_KEY: "2026-07-28",
+                types.CLIENT_CAPABILITIES_META_KEY: {},
+                types.CLIENT_INFO_META_KEY: {"name": "browser-test", "version": "1.0"},
+            }
+            mcp_headers = {
+                "Origin": "https://chatgpt.com",
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "MCP-Protocol-Version": "2026-07-28",
+            }
+            s_disc, h_disc, b_disc = client.request(
+                API_HOSTS[0],
+                summary_contract.MCP_PATH,
+                "POST",
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "server/discover",
+                        "params": {"_meta": modern_meta},
+                    }
+                ).encode(),
+                headers={**mcp_headers, "MCP-Method": "server/discover"},
+            )
+            assert (
+                s_disc == 200
+                and {k.lower(): v for k, v in h_disc.items()}["access-control-allow-origin"] == "*"
+            ), b_disc
+            assert "2026-07-28" in json.loads(b_disc)["result"]["supportedVersions"]
+            s_list, h_list, b_list = client.request(
+                API_HOSTS[0],
+                summary_contract.MCP_PATH,
+                "POST",
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/list",
+                        "params": {"_meta": modern_meta},
+                    }
+                ).encode(),
+                headers={**mcp_headers, "MCP-Method": "tools/list"},
+            )
+            assert (
+                s_list == 200
+                and {k.lower(): v for k, v in h_list.items()}["access-control-allow-origin"] == "*"
+            )
+            assert [t["name"] for t in json.loads(b_list)["result"]["tools"]] == [
+                summary_contract.TOOL_NAME
+            ]
+            s_call, h_call, b_call = client.request(
+                API_HOSTS[0],
+                summary_contract.MCP_PATH,
+                "POST",
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": summary_contract.TOOL_NAME,
+                            "arguments": {
+                                "ecosystem": "pypi",
+                                "name": "django",
+                                "version": "2.2.17",
+                            },
+                            "_meta": modern_meta,
+                        },
+                    }
+                ).encode(),
+                headers={
+                    **mcp_headers,
+                    "MCP-Method": "tools/call",
+                    "MCP-Name": summary_contract.TOOL_NAME,
+                },
+                client_ip="8.8.8.8",
+            )
+            assert (
+                s_call == 200
+                and {k.lower(): v for k, v in h_call.items()}["access-control-allow-origin"] == "*"
+            )
+            call_doc = json.loads(b_call)["result"]["structuredContent"]
+            summary_contract.SUMMARY_VALIDATOR.validate(call_doc)
+            assert call_doc["artifact"]["ecosystem"] == "pypi"
+            assert call_doc["client_signature_verified"] is False
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+            server.should_exit = True
+            uv_thread.join(timeout=5)
