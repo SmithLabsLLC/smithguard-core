@@ -204,6 +204,16 @@ def _response_expiry(document: dict[str, Any]) -> datetime | None:
     return min(expiries) if expiries else None
 
 
+def _final_response_expiry(
+    result: dict[str, Any], output: dict[str, Any], *, summary: bool
+) -> datetime | None:
+    expiry = _response_expiry(result)
+    if summary and output["assessment_freshness"] == "fresh":
+        valid_until = datetime.fromisoformat(output["valid_until"])
+        expiry = min(expiry, valid_until) if expiry is not None else valid_until
+    return expiry
+
+
 class UsageCounts:
     """Privacy-safe usage counts: route template, method and status only (no address,
     coordinate or query). A summary line per combination goes to the service log every
@@ -944,6 +954,52 @@ class _PublicAssessmentRuntime:
             )
             raise
 
+    async def _finalize_owned_response(
+        self,
+        result: dict[str, Any],
+        output: dict[str, Any],
+        result_watermark: str | None,
+        *,
+        assess: Callable[[], tuple[dict[str, Any], str | None]],
+        parsed_request: dict[str, Any],
+        summary: bool,
+        deadline: float,
+        check_active: Callable[[], None],
+        disconnect: asyncio.Task[None],
+        stopped: Event,
+    ) -> tuple[Response, dict[str, Any], str | None, datetime]:
+        """Serialize and close disconnect watching without yielding after the final expiry check."""
+        while True:
+            while (
+                expiry := _final_response_expiry(result, output, summary=summary)
+            ) is not None and self.local_clock() >= expiry:
+                result, result_watermark = await self.run_bounded(assess, deadline=deadline)
+                check_active()
+                result = self.project_for_caller(result, parsed_request, summary=summary)
+                output = (
+                    project_summary(result, parsed_request["artifact"], now=self.local_clock())
+                    if summary
+                    else result
+                )
+            response = JSONResponse(
+                output, headers={**self.response_headers, "Cache-Control": "no-store"}
+            )
+            check_active()
+            expiry = _final_response_expiry(result, output, summary=summary)
+            if expiry is not None and self.local_clock() >= expiry:
+                continue
+            if not disconnect.done():
+                disconnect.cancel()
+                with suppress(asyncio.CancelledError):
+                    await disconnect
+            if stopped.is_set():
+                raise TimeoutError
+            check_active()
+            expiry = _final_response_expiry(result, output, summary=summary)
+            commit_now = self.local_clock()
+            if expiry is None or commit_now < expiry:
+                return response, result, result_watermark, commit_now
+
     async def assessment_work(
         self,
         request: Request,
@@ -1013,9 +1069,10 @@ class _PublicAssessmentRuntime:
                         projected = project_summary(
                             projected, parsed_request["artifact"], now=self.local_clock()
                         )
-                    if expiry is not None and self.local_clock() >= expiry:
-                        continue
-                    return JSONResponse(
+                        if projected["assessment_freshness"] == "fresh":
+                            valid_until = datetime.fromisoformat(projected["valid_until"])
+                            expiry = min(expiry, valid_until) if expiry is not None else valid_until
+                    response = JSONResponse(
                         projected,
                         headers={
                             **self.response_headers,
@@ -1023,6 +1080,10 @@ class _PublicAssessmentRuntime:
                             "X-SmithGuard-Cache": "hit",
                         },
                     )
+                    check_active()
+                    if expiry is not None and self.local_clock() >= expiry:
+                        continue
+                    return response
                 if singleflight_leader:
                     break
                 async with asyncio.timeout_at(deadline):
@@ -1099,21 +1160,25 @@ class _PublicAssessmentRuntime:
                 await asyncio.shield(loop.run_in_executor(self.quota_executor, complete_quota))
                 quota_completed = True
             try:
-                # Quota I/O can span a warning or source-freshness expiry. Recompute
-                # within the same reservation/accounting result; never extend expiry.
-                while (
-                    expiry := _response_expiry(result)
-                ) is not None and self.local_clock() >= expiry:
-                    result, result_watermark = await self.run_bounded(assess, deadline=deadline)
-                    check_active()
-                    result = self.project_for_caller(result, parsed_request, summary=summary)
-                    output = (
-                        project_summary(result, parsed_request["artifact"], now=self.local_clock())
-                        if summary
-                        else result
-                    )
-                response = JSONResponse(
-                    output, headers={**self.response_headers, "Cache-Control": "no-store"}
+                # Quota I/O, JSON serialization, or disconnect cleanup can span a warning
+                # or source-freshness expiry. Recompute within the same reservation/accounting
+                # result; never extend expiry or yield after the final expiry check.
+                (
+                    response,
+                    result,
+                    result_watermark,
+                    commit_now,
+                ) = await self._finalize_owned_response(
+                    result,
+                    output,
+                    result_watermark,
+                    assess=assess,
+                    parsed_request=parsed_request,
+                    summary=summary,
+                    deadline=deadline,
+                    check_active=check_active,
+                    disconnect=disconnect,
+                    stopped=stopped,
                 )
                 if pending is None:
                     raise RuntimeError("assessment completion has no retained owner")
@@ -1121,19 +1186,10 @@ class _PublicAssessmentRuntime:
                     identity,
                     result,
                     owner=pending,
-                    now=self.local_clock(),
+                    now=commit_now,
                     watermark=result_watermark,
                 )
                 singleflight_leader = False
-                # Finish the disconnect watcher first, so no await remains between this
-                # check and the return (awaiting the finished task later does not
-                # yield): either the caller gets this answer, or it already got a 503
-                # and the check is refunded.
-                disconnect.cancel()
-                with suppress(asyncio.CancelledError):
-                    await disconnect
-                if stopped.is_set():
-                    raise TimeoutError
                 if answer_ready is not None:
                     answer_ready.set()
             except BaseException:

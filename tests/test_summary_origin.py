@@ -541,3 +541,34 @@ def test_real_app_behind_nginx_handles_route_specific_preflights_and_modern_2026
                 process.wait(timeout=5)
             server.should_exit = True
             uv_thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_nginx_accepts_rfc3986_https_ipv6_origins_and_rejects_invalid_ipv6(legacy):
+    with origin(legacy=legacy) as running:
+        for valid_origin in ("https://[2001:db8::1]", "https://[2001:db8::1]:8443"):
+            status, headers, _ = running.request(
+                API_HOSTS[0],
+                "/mcp/summaries",
+                "GET",
+                headers={"Origin": valid_origin},
+            )
+            assert status == 405, valid_origin
+            assert headers.get("Access-Control-Allow-Origin") == "*", valid_origin
+            assert headers.get("Vary") == "Origin"
+            assert headers.get("Cache-Control") == "no-store"
+        for invalid_origin in (
+            "http://[2001:db8::1]",
+            "https://[::::]",
+            "https://[2001:db8:::1]",
+            "https://[2001:db8::1::2]",
+            "https://[1:2:3:4:5:6:7:8:9]",
+        ):
+            status, headers, _ = running.request(
+                API_HOSTS[0],
+                "/mcp/summaries",
+                "GET",
+                headers={"Origin": invalid_origin},
+            )
+            assert status == 405, invalid_origin
+            assert "Access-Control-Allow-Origin" not in headers, invalid_origin

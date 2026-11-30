@@ -234,7 +234,9 @@ def _incident(incident: dict, unresolved_sources: set[str]) -> dict:
     if any(row["source_id"] in contract.CREDITED_SOURCES for row in incident["source_reports"][4:]):
         raise SummaryRejected("summary_limit_exceeded")
     result["aliases"] = _bounded_items(incident["aliases"], contract.RECORD_ID, 20)
-    result["citations"] = [url for url in incident["upstream_urls"] if CITATION.fullmatch(url)][:4]
+    result["citations"] = [
+        url for url in incident["upstream_urls"] if len(url) <= 512 and CITATION.fullmatch(url)
+    ][:4]
     result["source_reports"] = [
         _source(item, unresolved=item["source_id"] in unresolved_sources)
         for item in incident["source_reports"][:4]

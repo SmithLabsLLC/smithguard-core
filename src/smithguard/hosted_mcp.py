@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import re
@@ -37,7 +38,18 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _PORT_RE = (
     r"(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])"
 )
-_ORIGIN_AUTHORITY_RE = re.compile(rf"^(?:\[::1\]|[A-Za-z0-9.-]+)(?::{_PORT_RE})?$")
+_IPV6_RE = (
+    r"(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,7}:"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}"
+    r"|[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){1,6}"
+    r"|:(?:(?::[0-9A-Fa-f]{1,4}){1,7}|:))"
+)
+_ORIGIN_AUTHORITY_RE = re.compile(rf"^(?:\[{_IPV6_RE}\]|[A-Za-z0-9.-]+)(?::{_PORT_RE})?$")
 _ORIGIN_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+$|^[0-9A-Fa-f:]+$")
 MCP_CORS_PREFLIGHT_HEADERS = {
     "Access-Control-Allow-Origin": "*",
@@ -66,6 +78,11 @@ def valid_browser_origin(origin: str) -> bool:
     host = parsed.hostname
     if not host or not _ORIGIN_HOST_RE.fullmatch(host):
         return False
+    if authority.startswith("["):
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return False
     if port is not None and not (1 <= port <= 65535):
         return False
     if scheme == "https":

@@ -2065,3 +2065,176 @@ def test_site_verifier_binds_summary_openapi_mirror_to_packaged_schema():
         site.verify_site_files(
             files, contract_bytes=contract_bytes, summary_contract_bytes=b"different\n"
         )
+
+
+def test_oversized_citation_is_omitted_without_failing_summary(assessment):
+    oversized = "https://github.com/org/" + "a" * 480 + "/security/advisories/GHSA-1234-5678-90ab"
+    valid = "https://github.com/advisories/GHSA-1234-5678-90ab"
+    assert len(oversized) > 512
+    assessment["incidents"] = [assessment["incidents"][0]]
+    assessment["incidents"][0]["upstream_urls"] = [oversized, valid]
+    report = project_summary(assessment, assessment["artifact"], now=NOW)
+    contract.SUMMARY_VALIDATOR.validate(report)
+    assert report["incidents"][0]["citations"] == [valid]
+    assert report["omissions"]["citations"] == 1
+
+
+def test_valid_browser_origin_accepts_rfc3986_https_ipv6_and_rejects_invalid_ipv6():
+    from smithguard.hosted_mcp import valid_browser_origin
+
+    for origin in (
+        "https://[2001:db8::1]",
+        "https://[2001:db8::1]:8443",
+        "https://[::1]:8443",
+        "https://[2001:0db8:85a3:0000:0000:8a2e:0370:7334]",
+        "https://[::]",
+    ):
+        assert valid_browser_origin(origin) is True, origin
+    for origin in (
+        "http://[2001:db8::1]",
+        "https://[::::]",
+        "https://[2001:db8:::1]",
+        "https://[2001:db8::1::2]",
+        "https://[1:2:3:4:5:6:7:8:9]",
+        "https://[2001:db8::1%eth0]",
+    ):
+        assert valid_browser_origin(origin) is False, origin
+
+
+def test_expiry_crossed_during_response_serialization_recomputes_freshness(database, monkeypatch):
+    import time
+
+    from sqlalchemy.orm import sessionmaker
+
+    from smithguard.anonymous_quota import AnonymousQuotaStore
+    from smithguard.feeds import SnapshotSigner
+    from smithguard.origin_advisories import append_origin_advisory, normalize_origin_record
+    from smithguard.supplemental_store import append_snapshot
+    from tests.api_client import TestClient
+
+    records = []
+    with Session(database.engine) as session, session.begin():
+        for vuln_id, pkg in (
+            ("GO-2026-9994", "example.com/serrace"),
+            ("GO-2026-9995", "example.com/cacherace"),
+        ):
+            go_doc = {
+                "id": vuln_id,
+                "published": "2026-08-04T00:00:00Z",
+                "modified": "2026-08-05T00:00:00Z",
+                "aliases": [],
+                "database_specific": {
+                    "review_status": "REVIEWED",
+                    "url": f"https://pkg.go.dev/vuln/{vuln_id}",
+                },
+                "affected": [
+                    {
+                        "package": {"ecosystem": "Go", "name": pkg},
+                        "ranges": [
+                            {
+                                "type": "SEMVER",
+                                "events": [{"introduced": "1.0.0"}, {"fixed": "1.2.4"}],
+                            }
+                        ],
+                        "versions": ["1.2.3"],
+                    }
+                ],
+            }
+            go_rec = normalize_origin_record("go", canonical_json_bytes(go_doc))
+            appended = append_origin_advisory(
+                session,
+                record=go_rec,
+                evidence_id=f"gbsec:evidence:{vuln_id.lower()}",
+                governance_decision_id=f"gbsec:governance:{vuln_id.lower()}",
+                observed_at=NOW - timedelta(hours=30),
+            )
+            records.append((go_rec, appended))
+        append_snapshot(
+            session,
+            source_id=contract.GO_VULNDB,
+            mode="public",
+            state="complete",
+            observed_at=NOW - timedelta(hours=29, minutes=59, seconds=58),
+            source_as_of=NOW - timedelta(hours=30),
+            document={"source_url": records[0][0].canonical_url},
+            facts={
+                go_rec.upstream_record_id: {
+                    "source_sha256": go_rec.source_sha256,
+                    "license_expression": go_rec.license_expression,
+                    "attribution_urls": list(go_rec.attribution_urls),
+                    "context": dict(go_rec.context),
+                    "catalog_event_id": appended.catalog_event_id,
+                    "state": go_rec.state,
+                }
+                for go_rec, appended in records
+            },
+        )
+    clock_now = [NOW]
+    real_json_response = api.JSONResponse
+    mode = ["owned"]
+
+    def ticking_json_response(content, *args, **kwargs):
+        headers = kwargs.get("headers") or {}
+        is_fresh = isinstance(content, dict) and content.get("assessment_freshness") == "fresh"
+        if is_fresh and (
+            mode[0] == "owned"
+            or (mode[0] == "cache_hit" and headers.get("X-SmithGuard-Cache") == "hit")
+        ):
+            mode[0] = "done"
+            clock_now[0] = NOW + timedelta(seconds=5)
+        return real_json_response(content, *args, **kwargs)
+
+    monkeypatch.setattr(api, "JSONResponse", ticking_json_response)
+    app = api.create_public_beta_app(
+        session_factory=sessionmaker(database.engine),
+        signer=SnapshotSigner.ephemeral(),
+        base_url="https://security.example",
+        clock=lambda: clock_now[0],
+        anonymous_quota_store=AnonymousQuotaStore(),
+        anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+        trusted_proxy_header=True,
+    )
+    with TestClient(
+        app,
+        base_url="https://security.example",
+        client=("127.0.0.1", 50000),
+        headers={"X-Forwarded-For": "8.8.8.8"},
+    ) as client:
+        for _ in range(100):
+            if client.get("/v1/coverage.json").status_code == 200:
+                break
+            time.sleep(0.02)
+        resp = client.post(
+            contract.REST_PATH,
+            json={"ecosystem": "go", "name": "example.com/serrace", "version": "1.2.3"},
+        )
+        assert mode[0] == "done"
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        lane = next(
+            item for item in body["source_freshness"] if item["source_id"] == contract.GO_VULNDB
+        )
+        assert lane["freshness_state"] == "stale"
+        assert body["incidents"][0]["source_reports"][0]["source_fixed_versions"] == []
+        assert body["check_state"] == "partial"
+
+        # Now prove the same serialization-expiry guard on the cache-hit path.
+        clock_now[0] = NOW
+        mode[0] = "warmup"
+        coord2 = {"ecosystem": "go", "name": "example.com/cacherace", "version": "1.2.3"}
+        warm = client.post(contract.REST_PATH, json=coord2)
+        assert warm.status_code == 200 and warm.json()["assessment_freshness"] == "fresh"
+        mode[0] = "cache_hit"
+        second = client.post(contract.REST_PATH, json=coord2)
+        assert mode[0] == "done"
+        assert second.status_code == 200, second.text
+        assert "x-smithguard-cache" not in {k.lower() for k in second.headers}
+        second_body = second.json()
+        lane2 = next(
+            item
+            for item in second_body["source_freshness"]
+            if item["source_id"] == contract.GO_VULNDB
+        )
+        assert lane2["freshness_state"] == "stale"
+        assert second_body["incidents"][0]["source_reports"][0]["source_fixed_versions"] == []
+        assert second_body["check_state"] == "partial"
