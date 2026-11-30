@@ -2238,3 +2238,374 @@ def test_expiry_crossed_during_response_serialization_recomputes_freshness(datab
         assert lane2["freshness_state"] == "stale"
         assert second_body["incidents"][0]["source_reports"][0]["source_fixed_versions"] == []
         assert second_body["check_state"] == "partial"
+
+
+def test_expiry_crossed_during_cache_serialization_mcp_and_disconnect_retry(database, monkeypatch):
+    import asyncio
+    import threading
+    import time
+
+    from sqlalchemy.orm import sessionmaker
+
+    from smithguard import hosted_mcp
+    from smithguard.anonymous_quota import AnonymousQuotaStore
+    from smithguard.feeds import SnapshotSigner
+    from smithguard.origin_advisories import append_origin_advisory, normalize_origin_record
+    from smithguard.supplemental_store import append_snapshot
+    from tests.api_client import TestClient
+
+    records = []
+    with Session(database.engine) as session, session.begin():
+        for vuln_id, pkg in (
+            ("GO-2026-9996", "example.com/cachesers"),
+            ("GO-2026-9997", "example.com/mcprace"),
+            ("GO-2026-9998", "example.com/discretry"),
+            ("GO-2026-9999", "example.com/cachedisc"),
+        ):
+            go_doc = {
+                "id": vuln_id,
+                "published": "2026-08-04T00:00:00Z",
+                "modified": "2026-08-05T00:00:00Z",
+                "aliases": [],
+                "database_specific": {
+                    "review_status": "REVIEWED",
+                    "url": f"https://pkg.go.dev/vuln/{vuln_id}",
+                },
+                "affected": [
+                    {
+                        "package": {"ecosystem": "Go", "name": pkg},
+                        "ranges": [
+                            {
+                                "type": "SEMVER",
+                                "events": [{"introduced": "1.0.0"}, {"fixed": "1.2.4"}],
+                            }
+                        ],
+                        "versions": ["1.2.3"],
+                    }
+                ],
+            }
+            go_rec = normalize_origin_record("go", canonical_json_bytes(go_doc))
+            appended = append_origin_advisory(
+                session,
+                record=go_rec,
+                evidence_id=f"gbsec:evidence:{vuln_id.lower()}",
+                governance_decision_id=f"gbsec:governance:{vuln_id.lower()}",
+                observed_at=NOW - timedelta(hours=30),
+            )
+            records.append((go_rec, appended))
+        append_snapshot(
+            session,
+            source_id=contract.GO_VULNDB,
+            mode="public",
+            state="complete",
+            observed_at=NOW - timedelta(hours=29, minutes=59, seconds=58),
+            source_as_of=NOW - timedelta(hours=30),
+            document={"source_url": records[0][0].canonical_url},
+            facts={
+                go_rec.upstream_record_id: {
+                    "source_sha256": go_rec.source_sha256,
+                    "license_expression": go_rec.license_expression,
+                    "attribution_urls": list(go_rec.attribution_urls),
+                    "context": dict(go_rec.context),
+                    "catalog_event_id": appended.catalog_event_id,
+                    "state": go_rec.state,
+                }
+                for go_rec, appended in records
+            },
+        )
+
+    clock_now = [NOW]
+    quota_store = AnonymousQuotaStore()
+    app = api.create_public_beta_app(
+        session_factory=sessionmaker(database.engine),
+        signer=SnapshotSigner.ephemeral(),
+        base_url="https://api.smithguard.io",
+        clock=lambda: clock_now[0],
+        anonymous_quota_store=quota_store,
+        anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+        trusted_proxy_header=True,
+    )
+
+    # 1) Cache payload serialization crossing the cutoff recomputes before committing/returning.
+    real_canonical = api.canonical_json_bytes
+    cache_ser_fired = [False]
+
+    def ticking_canonical(value):
+        if (
+            not cache_ser_fired[0]
+            and isinstance(value, dict)
+            and value.get("artifact", {}).get("name") == "example.com/cachesers"
+        ):
+            cache_ser_fired[0] = True
+            clock_now[0] = NOW + timedelta(seconds=5)
+        return real_canonical(value)
+
+    monkeypatch.setattr(api, "canonical_json_bytes", ticking_canonical)
+
+    # 2) Hosted MCP response construction crossing the cutoff retries and returns stale/partial.
+    real_summary_result = hosted_mcp._summary_result
+    mcp_fired = [False]
+
+    def ticking_summary_result(document, *, is_error):
+        if (
+            not mcp_fired[0]
+            and not is_error
+            and document.get("assessment_freshness") == "fresh"
+            and document.get("artifact", {}).get("name") == "example.com/mcprace"
+        ):
+            mcp_fired[0] = True
+            clock_now[0] = NOW + timedelta(seconds=5)
+        return real_summary_result(document, is_error=is_error)
+
+    monkeypatch.setattr(hosted_mcp, "_summary_result", ticking_summary_result)
+
+    with TestClient(
+        app,
+        base_url="https://api.smithguard.io",
+        client=("127.0.0.1", 50000),
+        headers={"X-Forwarded-For": "8.8.8.8"},
+    ) as client:
+        for _ in range(100):
+            if client.get("/v1/coverage.json").status_code == 200:
+                break
+            time.sleep(0.02)
+
+        resp1 = client.post(
+            contract.REST_PATH,
+            json={"ecosystem": "go", "name": "example.com/cachesers", "version": "1.2.3"},
+        )
+        assert cache_ser_fired[0] is True
+        assert resp1.status_code == 200, resp1.text
+        b1 = resp1.json()
+        assert (
+            next(x for x in b1["source_freshness"] if x["source_id"] == contract.GO_VULNDB)[
+                "freshness_state"
+            ]
+            == "stale"
+        )
+        assert b1["incidents"][0]["source_reports"][0]["source_fixed_versions"] == []
+
+        clock_now[0] = NOW
+        mcp_resp = client.post(
+            contract.MCP_PATH,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": contract.TOOL_NAME,
+                    "arguments": {
+                        "ecosystem": "go",
+                        "name": "example.com/mcprace",
+                        "version": "1.2.3",
+                    },
+                },
+            },
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "MCP-Protocol-Version": "2025-11-25",
+            },
+        )
+        assert mcp_fired[0] is True
+        assert mcp_resp.status_code == 200, mcp_resp.text
+        mcp_doc = mcp_resp.json()["result"]["structuredContent"]
+        assert (
+            next(x for x in mcp_doc["source_freshness"] if x["source_id"] == contract.GO_VULNDB)[
+                "freshness_state"
+            ]
+            == "stale"
+        )
+        assert mcp_doc["incidents"][0]["source_reports"][0]["source_fixed_versions"] == []
+        assert mcp_doc["check_state"] == "partial"
+
+    # 3) Direct ASGI checks for (a) cache-hit disconnect cleanup crossing expiry and
+    #    (b) owned-response disconnect cleanup crossing expiry + client disconnect during retry.
+    async def run_asgi_boundaries() -> None:
+        loop = asyncio.get_running_loop()
+        cache_body = json.dumps(
+            {"ecosystem": "go", "name": "example.com/cachedisc", "version": "1.2.3"}
+        ).encode()
+        cache_scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "https",
+            "path": contract.REST_PATH,
+            "raw_path": contract.REST_PATH.encode(),
+            "query_string": b"",
+            "headers": [
+                (b"host", b"api.smithguard.io"),
+                (b"content-type", b"application/json"),
+                (b"x-forwarded-for", b"8.8.4.4"),
+            ],
+            "client": ("127.0.0.1", 50000),
+            "server": ("api.smithguard.io", 443),
+        }
+
+        async def wait_coverage(target_app) -> None:
+            for _ in range(100):
+                cov_msgs: list[dict] = []
+
+                async def cov_recv():
+                    return {"type": "http.request", "body": b"", "more_body": False}
+
+                async def cov_send(msg, out=cov_msgs):
+                    out.append(msg)
+
+                await target_app(
+                    {
+                        **cache_scope,
+                        "method": "GET",
+                        "path": "/v1/coverage.json",
+                        "raw_path": b"/v1/coverage.json",
+                    },
+                    cov_recv,
+                    cov_send,
+                )
+                if any(m["type"] == "http.response.start" and m["status"] == 200 for m in cov_msgs):
+                    return
+                await asyncio.sleep(0.02)
+            raise AssertionError("coverage did not become ready")
+
+        clock_now[0] = NOW
+        app_cache = api.create_public_beta_app(
+            session_factory=sessionmaker(database.engine),
+            signer=SnapshotSigner.ephemeral(),
+            base_url="https://api.smithguard.io",
+            clock=lambda: clock_now[0],
+            anonymous_quota_store=AnonymousQuotaStore(),
+            anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+            trusted_proxy_header=True,
+        )
+        async with app_cache.router.lifespan_context(app_cache):
+            await wait_coverage(app_cache)
+
+            clock_now[0] = NOW
+            warm_msgs: list[dict] = []
+            warm_count = [0]
+
+            async def warm_recv():
+                warm_count[0] += 1
+                if warm_count[0] == 1:
+                    return {"type": "http.request", "body": cache_body, "more_body": False}
+                await asyncio.Future()
+
+            async def warm_send(msg):
+                warm_msgs.append(msg)
+
+            await app_cache(cache_scope, warm_recv, warm_send)
+            assert next(m for m in warm_msgs if m["type"] == "http.response.start")["status"] == 200
+            warm_doc = json.loads(
+                b"".join(m.get("body", b"") for m in warm_msgs if m["type"] == "http.response.body")
+            )
+            assert warm_doc["assessment_freshness"] == "fresh"
+
+            sent_cache_hit: list[dict] = []
+            cache_recv_count = [0]
+            clock_now[0] = NOW
+
+            async def cache_receive():
+                cache_recv_count[0] += 1
+                if cache_recv_count[0] == 1:
+                    return {"type": "http.request", "body": cache_body, "more_body": False}
+                if cache_recv_count[0] == 2:
+                    try:
+                        await asyncio.Future()
+                    except asyncio.CancelledError:
+                        clock_now[0] = NOW + timedelta(seconds=5)
+                        raise
+                await asyncio.Future()
+
+            async def cache_send(message):
+                sent_cache_hit.append(message)
+
+            await app_cache(cache_scope, cache_receive, cache_send)
+            start_msg = next(m for m in sent_cache_hit if m["type"] == "http.response.start")
+            headers_lower = {k.lower(): v for k, v in start_msg["headers"]}
+            assert start_msg["status"] == 200
+            assert b"x-smithguard-cache" not in headers_lower
+            body_bytes = b"".join(
+                m.get("body", b"") for m in sent_cache_hit if m["type"] == "http.response.body"
+            )
+            cache_doc = json.loads(body_bytes)
+            assert (
+                next(
+                    x for x in cache_doc["source_freshness"] if x["source_id"] == contract.GO_VULNDB
+                )["freshness_state"]
+                == "stale"
+            )
+            assert cache_doc["incidents"][0]["source_reports"][0]["source_fixed_versions"] == []
+
+        # Now prove Finding 2: cutoff crosses during watcher cleanup -> watcher restarts ->
+        # client disconnects during the reassessment retry -> completed daily quota is refunded.
+        quota_store2 = AnonymousQuotaStore()
+        assess_calls = [0]
+        watcher_restarted = threading.Event()
+        allow_disconnect = asyncio.Event()
+        disconnect_delivered = threading.Event()
+        real_assess = api.SmithGuardService.assess_public_artifact
+
+        def retry_disconnect_assess(self, session, payload):
+            if payload.get("name") == "example.com/discretry":
+                assess_calls[0] += 1
+                if assess_calls[0] == 2:
+                    assert watcher_restarted.wait(timeout=5.0)
+                    loop.call_soon_threadsafe(allow_disconnect.set)
+                    assert disconnect_delivered.wait(timeout=5.0)
+                    # Give the event loop a moment to set stopped after receive() returns.
+                    time.sleep(0.05)
+            return real_assess(self, session, payload)
+
+        monkeypatch.setattr(
+            api.SmithGuardService, "assess_public_artifact", retry_disconnect_assess
+        )
+        app2 = api.create_public_beta_app(
+            session_factory=sessionmaker(database.engine),
+            signer=SnapshotSigner.ephemeral(),
+            base_url="https://api.smithguard.io",
+            clock=lambda: clock_now[0],
+            anonymous_quota_store=quota_store2,
+            anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+            trusted_proxy_header=True,
+        )
+        clock_now[0] = NOW
+        async with app2.router.lifespan_context(app2):
+            await wait_coverage(app2)
+
+            disc_body = json.dumps(
+                {"ecosystem": "go", "name": "example.com/discretry", "version": "1.2.3"}
+            ).encode()
+            disc_recv_count = [0]
+            disc_sent: list[dict] = []
+
+            async def disc_receive():
+                disc_recv_count[0] += 1
+                if disc_recv_count[0] == 1:
+                    return {"type": "http.request", "body": disc_body, "more_body": False}
+                if disc_recv_count[0] == 2:
+                    try:
+                        await asyncio.Future()
+                    except asyncio.CancelledError:
+                        clock_now[0] = NOW + timedelta(seconds=5)
+                        raise
+                watcher_restarted.set()
+                await allow_disconnect.wait()
+                disconnect_delivered.set()
+                return {"type": "http.disconnect"}
+
+            async def disc_send(message):
+                disc_sent.append(message)
+
+            await app2(cache_scope, disc_receive, disc_send)
+            disc_start = next(m for m in disc_sent if m["type"] == "http.response.start")
+            assert disc_start["status"] == 503
+            assert assess_calls[0] == 2
+            assert watcher_restarted.is_set()
+            completed_rows = quota_store2._connection.execute(
+                "SELECT COUNT(*) FROM anonymous_assessment_quota WHERE state = 'complete'"
+            ).fetchone()[0]
+            assert completed_rows == 0
+
+    asyncio.run(run_asgi_boundaries())

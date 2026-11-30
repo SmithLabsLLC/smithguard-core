@@ -5,7 +5,7 @@ import json
 import logging
 import sys
 from collections import Counter
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
@@ -62,6 +62,7 @@ from smithguard.hosted_mcp import (
     HostedMCP,
     valid_browser_origin,
 )
+from smithguard.identifiers import canonical_json_bytes
 from smithguard.operational_health import public_readiness
 from smithguard.service import NotFound, ServiceError, SmithGuardService
 from smithguard.snapshot_archive import SnapshotArchive
@@ -954,6 +955,53 @@ class _PublicAssessmentRuntime:
             )
             raise
 
+    async def _finalize_cached_response(
+        self,
+        cached: dict[str, Any],
+        parsed_request: dict[str, Any],
+        *,
+        summary: bool,
+        check_active: Callable[[], None],
+        disconnect_task: list[asyncio.Task[None]],
+        observe_disconnect: Callable[[], Coroutine[Any, Any, None]],
+        stopped: Event,
+    ) -> Response | None:
+        """Project, serialize, and close disconnect watching before final expiry check."""
+        projected = self.project_for_caller(cached, parsed_request, summary=summary)
+        expiry = _response_expiry(projected)
+        if expiry is not None and self.local_clock() >= expiry:
+            return None
+        check_active()
+        if summary:
+            projected = project_summary(
+                projected, parsed_request["artifact"], now=self.local_clock()
+            )
+            if projected["assessment_freshness"] == "fresh":
+                valid_until = datetime.fromisoformat(projected["valid_until"])
+                expiry = min(expiry, valid_until) if expiry is not None else valid_until
+        response = JSONResponse(
+            projected,
+            headers={
+                **self.response_headers,
+                "Cache-Control": "no-store",
+                "X-SmithGuard-Cache": "hit",
+            },
+        )
+        check_active()
+        if expiry is not None and self.local_clock() >= expiry:
+            return None
+        if not disconnect_task[0].done():
+            disconnect_task[0].cancel()
+            with suppress(asyncio.CancelledError):
+                await disconnect_task[0]
+        if stopped.is_set():
+            raise TimeoutError
+        check_active()
+        if expiry is not None and self.local_clock() >= expiry:
+            disconnect_task[0] = asyncio.create_task(observe_disconnect())
+            return None
+        return response
+
     async def _finalize_owned_response(
         self,
         result: dict[str, Any],
@@ -965,9 +1013,10 @@ class _PublicAssessmentRuntime:
         summary: bool,
         deadline: float,
         check_active: Callable[[], None],
-        disconnect: asyncio.Task[None],
+        disconnect_task: list[asyncio.Task[None]],
+        observe_disconnect: Callable[[], Coroutine[Any, Any, None]],
         stopped: Event,
-    ) -> tuple[Response, dict[str, Any], str | None, datetime]:
+    ) -> tuple[Response, dict[str, Any], str | None, datetime, bytes]:
         """Serialize and close disconnect watching without yielding after the final expiry check."""
         while True:
             while (
@@ -984,21 +1033,24 @@ class _PublicAssessmentRuntime:
             response = JSONResponse(
                 output, headers={**self.response_headers, "Cache-Control": "no-store"}
             )
+            cache_payload = canonical_json_bytes(result)
             check_active()
             expiry = _final_response_expiry(result, output, summary=summary)
             if expiry is not None and self.local_clock() >= expiry:
                 continue
-            if not disconnect.done():
-                disconnect.cancel()
+            if not disconnect_task[0].done():
+                disconnect_task[0].cancel()
                 with suppress(asyncio.CancelledError):
-                    await disconnect
+                    await disconnect_task[0]
             if stopped.is_set():
                 raise TimeoutError
             check_active()
             expiry = _final_response_expiry(result, output, summary=summary)
             commit_now = self.local_clock()
             if expiry is None or commit_now < expiry:
-                return response, result, result_watermark, commit_now
+                return response, result, result_watermark, commit_now, cache_payload
+            # Cutoff passed during disconnect cleanup: restore disconnect watching before retrying.
+            disconnect_task[0] = asyncio.create_task(observe_disconnect())
 
     async def assessment_work(
         self,
@@ -1038,7 +1090,7 @@ class _PublicAssessmentRuntime:
         singleflight_identity = None
         singleflight_leader = False
         pending = None
-        disconnect = asyncio.create_task(observe_disconnect())
+        disconnect_task = [asyncio.create_task(observe_disconnect())]
         try:
             check_active()
             try:
@@ -1060,28 +1112,16 @@ class _PublicAssessmentRuntime:
                     loop=loop,
                 )
                 if cached is not None:
-                    projected = self.project_for_caller(cached, parsed_request, summary=summary)
-                    expiry = _response_expiry(projected)
-                    if expiry is not None and self.local_clock() >= expiry:
-                        continue
-                    check_active()
-                    if summary:
-                        projected = project_summary(
-                            projected, parsed_request["artifact"], now=self.local_clock()
-                        )
-                        if projected["assessment_freshness"] == "fresh":
-                            valid_until = datetime.fromisoformat(projected["valid_until"])
-                            expiry = min(expiry, valid_until) if expiry is not None else valid_until
-                    response = JSONResponse(
-                        projected,
-                        headers={
-                            **self.response_headers,
-                            "Cache-Control": "no-store",
-                            "X-SmithGuard-Cache": "hit",
-                        },
+                    response = await self._finalize_cached_response(
+                        cached,
+                        parsed_request,
+                        summary=summary,
+                        check_active=check_active,
+                        disconnect_task=disconnect_task,
+                        observe_disconnect=observe_disconnect,
+                        stopped=stopped,
                     )
-                    check_active()
-                    if expiry is not None and self.local_clock() >= expiry:
+                    if response is None:
                         continue
                     return response
                 if singleflight_leader:
@@ -1168,6 +1208,7 @@ class _PublicAssessmentRuntime:
                     result,
                     result_watermark,
                     commit_now,
+                    cache_payload,
                 ) = await self._finalize_owned_response(
                     result,
                     output,
@@ -1177,7 +1218,8 @@ class _PublicAssessmentRuntime:
                     summary=summary,
                     deadline=deadline,
                     check_active=check_active,
-                    disconnect=disconnect,
+                    disconnect_task=disconnect_task,
+                    observe_disconnect=observe_disconnect,
                     stopped=stopped,
                 )
                 if pending is None:
@@ -1188,6 +1230,7 @@ class _PublicAssessmentRuntime:
                     owner=pending,
                     now=commit_now,
                     watermark=result_watermark,
+                    payload=cache_payload,
                 )
                 singleflight_leader = False
                 if answer_ready is not None:
@@ -1259,9 +1302,10 @@ class _PublicAssessmentRuntime:
                     LOGGER.error("Anonymous quota cleanup failed type=%s", type(error).__name__)
             if singleflight_leader and singleflight_identity is not None and pending is not None:
                 self.assessment_responses.abort(singleflight_identity, owner=pending)
-            disconnect.cancel()
-            with suppress(asyncio.CancelledError):
-                await disconnect
+            if not disconnect_task[0].done():
+                disconnect_task[0].cancel()
+                with suppress(asyncio.CancelledError):
+                    await disconnect_task[0]
 
 
 def _query_document(request: Request) -> dict[str, str]:
@@ -1624,6 +1668,7 @@ def create_public_beta_app(
         contract=_generated_public_beta_openapi(),
         hosts={allowed_host, *PUBLIC_API_HOSTS},
         trusted_proxy_header=trusted_proxy_header,
+        clock=local_clock,
     )
     transport_route = hosted.route()
     local.router.routes.append(transport_route)
@@ -1633,6 +1678,7 @@ def create_public_beta_app(
         hosts={allowed_host, *PUBLIC_API_HOSTS},
         trusted_proxy_header=trusted_proxy_header,
         summary=True,
+        clock=local_clock,
     )
     # A second profile must not double the original MCP application's allowance.
     summaries.slots = hosted.slots

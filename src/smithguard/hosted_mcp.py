@@ -7,7 +7,10 @@ import ipaddress
 import json
 import logging
 import re
+from collections.abc import Callable
+from contextlib import suppress
 from copy import deepcopy
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -23,8 +26,9 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from smithguard import __version__, summary_contract
+from smithguard.assessment_cache import active_warning_expiry, origin_context_expiry
 from smithguard.bulletin_contract import MCP_INPUTS as BULLETIN_INPUTS
-from smithguard.identifiers import strict_json_loads
+from smithguard.identifiers import parse_timestamp, strict_json_loads
 
 MCP_PATH = "/mcp"
 MCP_TRANSPORT_METHODS = frozenset({"POST", "GET", "DELETE", "OPTIONS"})
@@ -289,6 +293,25 @@ def _tool_error(code: str, *, path: str, retryable: bool = False) -> types.CallT
     )
 
 
+def _mcp_document_expiry(document: dict[str, Any], *, summary: bool) -> datetime | None:
+    """Earliest freshness expiry of a validated MCP assessment or summary payload."""
+    expiries: list[datetime] = []
+    if summary:
+        if document.get("assessment_freshness") == "fresh" and isinstance(
+            document.get("valid_until"), str
+        ):
+            with suppress(ValueError):
+                expiries.append(parse_timestamp(document["valid_until"]))
+        origin_exp = origin_context_expiry(document)
+        if origin_exp is not None:
+            expiries.append(origin_exp)
+    else:
+        for candidate in (active_warning_expiry(document), origin_context_expiry(document)):
+            if candidate is not None:
+                expiries.append(candidate)
+    return min(expiries) if expiries else None
+
+
 class HostedMCP:
     """Own protocol lifetime and enforce finite, content-free request failures."""
 
@@ -300,12 +323,14 @@ class HostedMCP:
         hosts: set[str],
         trusted_proxy_header: bool,
         summary: bool = False,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.api = api
         self.hosts = hosts
         self.origins = {"https://" + host for host in hosts}
         self.trusted_proxy_header = trusted_proxy_header
         self.summary = summary
+        self.clock = clock or (lambda: datetime.now(UTC))
         self.path = summary_contract.MCP_PATH if summary else MCP_PATH
         self.tools = _summary_definitions() if summary else _tool_definitions(contract)
         self.validators = {
@@ -412,7 +437,15 @@ class HostedMCP:
                 )
                 if not validator.is_valid(document):
                     return failure("summary_unavailable")
+                if not response.is_error:
+                    expiry_box = request.scope.get("_smithguard_mcp_expiry")
+                    if isinstance(expiry_box, list):
+                        expiry_box[0] = _mcp_document_expiry(document, summary=True)
                 return _summary_result(document, is_error=response.is_error)
+            if params.name == "assess_public_artifact" and not response.is_error:
+                expiry_box = request.scope.get("_smithguard_mcp_expiry")
+                if isinstance(expiry_box, list):
+                    expiry_box[0] = _mcp_document_expiry(document, summary=False)
             return _tool_result(
                 document,
                 path,
@@ -563,26 +596,35 @@ class HostedMCP:
                             scope, receive, send
                         )
                         return
-                    pending = [{"type": "http.request", "body": bytes(body), "more_body": False}]
+                    body_bytes = bytes(body)
+                    while True:
+                        pending = [{"type": "http.request", "body": body_bytes, "more_body": False}]
+                        messages: list[Any] = []
+                        response_size = 0
+                        expiry_box: list[datetime | None] = [None]
+                        scope["_smithguard_mcp_expiry"] = expiry_box
 
-                    async def replay():
-                        return pending.pop() if pending else await receive()
+                        async def replay(queue=pending):
+                            return queue.pop() if queue else await receive()
 
-                    messages = []
-                    response_size = 0
+                        async def bounded_send(message, out=messages):
+                            nonlocal response_size
+                            response_size += len(message.get("body", b""))
+                            if response_size > (
+                                summary_contract.MAX_WIRE_BYTES
+                                if self.summary
+                                else MCP_MAX_RESPONSE_BYTES
+                            ):
+                                raise ValueError("MCP response exceeds its byte limit")
+                            out.append(message)
 
-                    async def bounded_send(message):
-                        nonlocal response_size
-                        response_size += len(message.get("body", b""))
-                        if response_size > (
-                            summary_contract.MAX_WIRE_BYTES
-                            if self.summary
-                            else MCP_MAX_RESPONSE_BYTES
-                        ):
-                            raise ValueError("MCP response exceeds its byte limit")
-                        messages.append(message)
-
-                    await self.protocol(scope, replay, bounded_send)
+                        try:
+                            await self.protocol(scope, replay, bounded_send)
+                        finally:
+                            scope.pop("_smithguard_mcp_expiry", None)
+                        expiry = expiry_box[0]
+                        if expiry is None or self.clock() < expiry:
+                            break
                 for message in messages:
                     await send(message)
             except (ValueError, TypeError, RecursionError, ValidationError):

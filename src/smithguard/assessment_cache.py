@@ -161,9 +161,11 @@ class AssessmentResponseCache:
         owner: asyncio.Future[None],
         now: datetime,
         watermark: str | None,
+        payload: bytes | None = None,
     ) -> None:
         key = canonical_json_bytes(identity)
-        payload = canonical_json_bytes(response)
+        if payload is None:
+            payload = canonical_json_bytes(response)
         warning_expiry = active_warning_expiry(response)
         origin_expiry = origin_context_expiry(response)
         expires_at = min(
