@@ -2609,3 +2609,449 @@ def test_expiry_crossed_during_cache_serialization_mcp_and_disconnect_retry(data
             assert completed_rows == 0
 
     asyncio.run(run_asgi_boundaries())
+
+
+def test_rest_http_boundary_expiry_after_shield_recomputes_cache_hit_and_owned(
+    database, monkeypatch
+):
+    import asyncio
+    import time
+
+    from sqlalchemy.orm import sessionmaker
+
+    from smithguard.anonymous_quota import AnonymousQuotaStore
+    from smithguard.feeds import SnapshotSigner
+    from smithguard.origin_advisories import append_origin_advisory, normalize_origin_record
+    from smithguard.supplemental_store import append_snapshot
+    from tests.api_client import TestClient
+
+    records = []
+    with Session(database.engine) as session, session.begin():
+        for vuln_id, pkg in (
+            ("GO-2026-9981", "example.com/shieldown"),
+            ("GO-2026-9982", "example.com/shieldhit"),
+        ):
+            go_doc = {
+                "id": vuln_id,
+                "published": "2026-08-04T00:00:00Z",
+                "modified": "2026-08-05T00:00:00Z",
+                "aliases": [],
+                "database_specific": {
+                    "review_status": "REVIEWED",
+                    "url": f"https://pkg.go.dev/vuln/{vuln_id}",
+                },
+                "affected": [
+                    {
+                        "package": {"ecosystem": "Go", "name": pkg},
+                        "ranges": [
+                            {
+                                "type": "SEMVER",
+                                "events": [{"introduced": "1.0.0"}, {"fixed": "1.2.4"}],
+                            }
+                        ],
+                        "versions": ["1.2.3"],
+                    }
+                ],
+            }
+            go_rec = normalize_origin_record("go", canonical_json_bytes(go_doc))
+            appended = append_origin_advisory(
+                session,
+                record=go_rec,
+                evidence_id=f"gbsec:evidence:{vuln_id.lower()}",
+                governance_decision_id=f"gbsec:governance:{vuln_id.lower()}",
+                observed_at=NOW - timedelta(hours=30),
+            )
+            records.append((go_rec, appended))
+        append_snapshot(
+            session,
+            source_id=contract.GO_VULNDB,
+            mode="public",
+            state="complete",
+            observed_at=NOW - timedelta(hours=29, minutes=59, seconds=58),
+            source_as_of=NOW - timedelta(hours=30),
+            document={"source_url": records[0][0].canonical_url},
+            facts={
+                go_rec.upstream_record_id: {
+                    "source_sha256": go_rec.source_sha256,
+                    "license_expression": go_rec.license_expression,
+                    "attribution_urls": list(go_rec.attribution_urls),
+                    "context": dict(go_rec.context),
+                    "catalog_event_id": appended.catalog_event_id,
+                    "state": go_rec.state,
+                }
+                for go_rec, appended in records
+            },
+        )
+
+    clock_now = [NOW]
+    quota_store = AnonymousQuotaStore()
+    reserve_calls = [0]
+    real_reserve = api.AnonymousAssessmentQuota.reserve
+
+    def counting_reserve(self, **kwargs):
+        reserve_calls[0] += 1
+        return real_reserve(self, **kwargs)
+
+    monkeypatch.setattr(api.AnonymousAssessmentQuota, "reserve", counting_reserve)
+    real_shield = asyncio.shield
+    shield_mode = ["owned"]
+
+    async def ticking_shield(arg):
+        value = await real_shield(arg)
+        if isinstance(value, api.Response) and value.status_code == 200:
+            is_hit = "x-smithguard-cache" in {k.lower() for k in value.headers}
+            if (shield_mode[0] == "owned" and not is_hit) or (
+                shield_mode[0] == "cache_hit" and is_hit
+            ):
+                shield_mode[0] = "done"
+                clock_now[0] = NOW + timedelta(seconds=5)
+        return value
+
+    monkeypatch.setattr(api.asyncio, "shield", ticking_shield)
+    app = api.create_public_beta_app(
+        session_factory=sessionmaker(database.engine),
+        signer=SnapshotSigner.ephemeral(),
+        base_url="https://api.smithguard.io",
+        clock=lambda: clock_now[0],
+        anonymous_quota_store=quota_store,
+        anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+        trusted_proxy_header=True,
+    )
+    with TestClient(
+        app,
+        base_url="https://api.smithguard.io",
+        client=("127.0.0.1", 50000),
+        headers={"X-Forwarded-For": "8.8.8.8"},
+    ) as client:
+        for _ in range(100):
+            if client.get("/v1/coverage.json").status_code == 200:
+                break
+            time.sleep(0.02)
+
+        # Owned response crossing cutoff after asyncio.shield(work) returns.
+        own_resp = client.post(
+            contract.REST_PATH,
+            json={"ecosystem": "go", "name": "example.com/shieldown", "version": "1.2.3"},
+        )
+        assert shield_mode[0] == "done"
+        assert own_resp.status_code == 200, own_resp.text
+        own_doc = own_resp.json()
+        assert (
+            next(x for x in own_doc["source_freshness"] if x["source_id"] == contract.GO_VULNDB)[
+                "freshness_state"
+            ]
+            == "stale"
+        )
+        assert own_doc["incidents"][0]["source_reports"][0]["source_fixed_versions"] == []
+        assert reserve_calls[0] == 1
+
+        # Cache-hit response crossing cutoff after asyncio.shield(work) returns.
+        clock_now[0] = NOW
+        shield_mode[0] = "warmup"
+        coord2 = {"ecosystem": "go", "name": "example.com/shieldhit", "version": "1.2.3"}
+        warm = client.post(contract.REST_PATH, json=coord2)
+        assert warm.status_code == 200 and warm.json()["assessment_freshness"] == "fresh"
+        shield_mode[0] = "cache_hit"
+        hit_resp = client.post(contract.REST_PATH, json=coord2)
+        assert shield_mode[0] == "done"
+        assert hit_resp.status_code == 200, hit_resp.text
+        assert "x-smithguard-cache" not in {k.lower() for k in hit_resp.headers}
+        hit_doc = hit_resp.json()
+        assert (
+            next(x for x in hit_doc["source_freshness"] if x["source_id"] == contract.GO_VULNDB)[
+                "freshness_state"
+            ]
+            == "stale"
+        )
+        assert hit_doc["incidents"][0]["source_reports"][0]["source_fixed_versions"] == []
+
+
+def test_summary_mcp_preliminary_warning_expiry_recomputes_verdict(database, monkeypatch):
+    import time
+
+    from sqlalchemy.orm import sessionmaker
+
+    from smithguard import hosted_mcp
+    from smithguard.anonymous_quota import AnonymousQuotaStore
+    from smithguard.feeds import SnapshotSigner
+    from smithguard.signals import (
+        WARNING_LIFETIME,
+        PreliminaryWarningDraft,
+        create_preliminary_warning,
+    )
+    from tests.api_client import TestClient
+
+    reviewed_at = NOW - WARNING_LIFETIME + timedelta(seconds=2)
+    with Session(database.engine) as session, session.begin():
+        create_preliminary_warning(
+            session,
+            draft=PreliminaryWarningDraft(
+                title="Synthetic warning expires during MCP summary build",
+                claim="An active early lead expires before MCP finishes framing the summary.",
+                affected_artifacts=("npm:warn-expiring-pkg@1.0.0",),
+                source_urls=("https://example.net/warn-expiring",),
+                evidence_class="web_only",
+                independent_source_clusters=1,
+                observed_at=reviewed_at,
+                reviewer_id="reviewer:api-test",
+            ),
+            reviewed_at=reviewed_at,
+        )
+
+    clock_now = [NOW]
+    real_summary_result = hosted_mcp._summary_result
+    warning_hook_fired = [False]
+
+    def ticking_summary_result(document, *, is_error):
+        if (
+            not warning_hook_fired[0]
+            and not is_error
+            and document.get("result") == "possibly_affected"
+        ):
+            warning_hook_fired[0] = True
+            assert document["valid_until"] == timestamp(NOW + timedelta(seconds=2))
+            clock_now[0] = NOW + timedelta(seconds=5)
+        return real_summary_result(document, is_error=is_error)
+
+    monkeypatch.setattr(hosted_mcp, "_summary_result", ticking_summary_result)
+    app = api.create_public_beta_app(
+        session_factory=sessionmaker(database.engine),
+        signer=SnapshotSigner.ephemeral(),
+        base_url="https://api.smithguard.io",
+        clock=lambda: clock_now[0],
+        anonymous_quota_store=AnonymousQuotaStore(),
+        anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+        trusted_proxy_header=True,
+    )
+    with TestClient(
+        app,
+        base_url="https://api.smithguard.io",
+        client=("127.0.0.1", 50000),
+        headers={"X-Forwarded-For": "8.8.8.8"},
+    ) as client:
+        for _ in range(100):
+            if client.get("/v1/coverage.json").status_code == 200:
+                break
+            time.sleep(0.02)
+        resp = client.post(
+            contract.MCP_PATH,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": contract.TOOL_NAME,
+                    "arguments": {
+                        "ecosystem": "npm",
+                        "name": "warn-expiring-pkg",
+                        "version": "1.0.0",
+                    },
+                },
+            },
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "MCP-Protocol-Version": "2025-11-25",
+            },
+        )
+        assert warning_hook_fired[0] is True
+        assert resp.status_code == 200, resp.text
+        doc = resp.json()["result"]["structuredContent"]
+        assert doc["result"] == "unknown"
+
+
+def test_mcp_freshness_retry_reuses_burst_slot_and_refunds_daily_quota_on_failure(
+    database, monkeypatch
+):
+    import time
+
+    from sqlalchemy.orm import sessionmaker
+
+    from smithguard import hosted_mcp
+    from smithguard.anonymous_quota import AnonymousQuotaStore
+    from smithguard.feeds import SnapshotSigner
+    from smithguard.origin_advisories import append_origin_advisory, normalize_origin_record
+    from smithguard.supplemental_store import append_snapshot
+    from tests.api_client import TestClient
+
+    records = []
+    with Session(database.engine) as session, session.begin():
+        for vuln_id, pkg in (
+            ("GO-2026-9983", "example.com/mcpburst"),
+            ("GO-2026-9984", "example.com/mcpfail"),
+        ):
+            go_doc = {
+                "id": vuln_id,
+                "published": "2026-08-04T00:00:00Z",
+                "modified": "2026-08-05T00:00:00Z",
+                "aliases": [],
+                "database_specific": {
+                    "review_status": "REVIEWED",
+                    "url": f"https://pkg.go.dev/vuln/{vuln_id}",
+                },
+                "affected": [
+                    {
+                        "package": {"ecosystem": "Go", "name": pkg},
+                        "ranges": [
+                            {
+                                "type": "SEMVER",
+                                "events": [{"introduced": "1.0.0"}, {"fixed": "1.2.4"}],
+                            }
+                        ],
+                        "versions": ["1.2.3"],
+                    }
+                ],
+            }
+            go_rec = normalize_origin_record("go", canonical_json_bytes(go_doc))
+            appended = append_origin_advisory(
+                session,
+                record=go_rec,
+                evidence_id=f"gbsec:evidence:{vuln_id.lower()}",
+                governance_decision_id=f"gbsec:governance:{vuln_id.lower()}",
+                observed_at=NOW - timedelta(hours=30),
+            )
+            records.append((go_rec, appended))
+        append_snapshot(
+            session,
+            source_id=contract.GO_VULNDB,
+            mode="public",
+            state="complete",
+            observed_at=NOW - timedelta(hours=29, minutes=59, seconds=58),
+            source_as_of=NOW - timedelta(hours=30),
+            document={"source_url": records[0][0].canonical_url},
+            facts={
+                go_rec.upstream_record_id: {
+                    "source_sha256": go_rec.source_sha256,
+                    "license_expression": go_rec.license_expression,
+                    "attribution_urls": list(go_rec.attribution_urls),
+                    "context": dict(go_rec.context),
+                    "catalog_event_id": appended.catalog_event_id,
+                    "state": go_rec.state,
+                }
+                for go_rec, appended in records
+            },
+        )
+
+    clock_now = [NOW]
+    quota_store = AnonymousQuotaStore()
+    reserve_calls = [0]
+    real_reserve = api.AnonymousAssessmentQuota.reserve
+
+    def counting_reserve(self, **kwargs):
+        reserve_calls[0] += 1
+        return real_reserve(self, **kwargs)
+
+    monkeypatch.setattr(api.AnonymousAssessmentQuota, "reserve", counting_reserve)
+    real_summary_result = hosted_mcp._summary_result
+    mcp_ticks = {"example.com/mcpburst": False, "example.com/mcpfail": False}
+
+    def ticking_summary_result(document, *, is_error):
+        name = document.get("artifact", {}).get("name")
+        if (
+            not is_error
+            and name in mcp_ticks
+            and not mcp_ticks[name]
+            and document.get("assessment_freshness") == "fresh"
+        ):
+            mcp_ticks[name] = True
+            clock_now[0] = NOW + timedelta(seconds=5)
+        return real_summary_result(document, is_error=is_error)
+
+    monkeypatch.setattr(hosted_mcp, "_summary_result", ticking_summary_result)
+    real_assess = api.SmithGuardService.assess_public_artifact
+    fail_second_calls = [0]
+
+    def failing_retry_assess(self, session, payload):
+        if payload.get("name") == "example.com/mcpfail":
+            fail_second_calls[0] += 1
+            if fail_second_calls[0] == 2:
+                raise SummaryRejected("summary_unavailable")
+        return real_assess(self, session, payload)
+
+    monkeypatch.setattr(api.SmithGuardService, "assess_public_artifact", failing_retry_assess)
+    app = api.create_public_beta_app(
+        session_factory=sessionmaker(database.engine),
+        signer=SnapshotSigner.ephemeral(),
+        base_url="https://api.smithguard.io",
+        clock=lambda: clock_now[0],
+        anonymous_quota_store=quota_store,
+        anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+        trusted_proxy_header=True,
+    )
+    mcp_headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": "2025-11-25",
+    }
+    with TestClient(
+        app,
+        base_url="https://api.smithguard.io",
+        client=("127.0.0.1", 50000),
+        headers={"X-Forwarded-For": "8.8.8.8"},
+    ) as client:
+        for _ in range(100):
+            if client.get("/v1/coverage.json").status_code == 200:
+                break
+            time.sleep(0.02)
+
+        # (a) Successful MCP freshness retry consumes exactly 1 burst slot and 1 daily check.
+        ok = client.post(
+            contract.MCP_PATH,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": contract.TOOL_NAME,
+                    "arguments": {
+                        "ecosystem": "go",
+                        "name": "example.com/mcpburst",
+                        "version": "1.2.3",
+                    },
+                },
+            },
+            headers=mcp_headers,
+        )
+        assert mcp_ticks["example.com/mcpburst"] is True
+        assert ok.status_code == 200, ok.text
+        ok_doc = ok.json()["result"]["structuredContent"]
+        assert (
+            next(x for x in ok_doc["source_freshness"] if x["source_id"] == contract.GO_VULNDB)[
+                "freshness_state"
+            ]
+            == "stale"
+        )
+        assert reserve_calls[0] == 1
+        completed_after_ok = quota_store._connection.execute(
+            "SELECT COUNT(*) FROM anonymous_assessment_quota WHERE state = 'complete'"
+        ).fetchone()[0]
+        assert completed_after_ok == 1
+
+        # (b) Failed MCP freshness retry uses 1 burst slot and refunds the daily check.
+        clock_now[0] = NOW
+        failed = client.post(
+            contract.MCP_PATH,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": contract.TOOL_NAME,
+                    "arguments": {
+                        "ecosystem": "go",
+                        "name": "example.com/mcpfail",
+                        "version": "1.2.3",
+                    },
+                },
+            },
+            headers=mcp_headers,
+        )
+        assert mcp_ticks["example.com/mcpfail"] is True
+        assert fail_second_calls[0] == 2
+        assert failed.status_code == 200, failed.text
+        assert failed.json()["result"]["isError"] is True
+        assert reserve_calls[0] == 2  # Exactly 1 reserve per MCP call, never 2 for a retry.
+        completed_after_fail = quota_store._connection.execute(
+            "SELECT COUNT(*) FROM anonymous_assessment_quota WHERE state = 'complete'"
+        ).fetchone()[0]
+        assert completed_after_fail == 1  # Only the first delivered call remains counted.

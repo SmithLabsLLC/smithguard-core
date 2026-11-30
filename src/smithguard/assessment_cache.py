@@ -22,6 +22,7 @@ CACHE_MAX_ENTRIES = 10_000
 CACHE_MAX_BYTES = 64 * 1024 * 1024
 CACHE_MAX_ENTRY_BYTES = 1024 * 1024
 CACHE_MAINTENANCE_SECONDS = 1.0
+_UNSET: Any = object()
 
 
 class AssessmentCacheCapacityError(RuntimeError):
@@ -161,18 +162,26 @@ class AssessmentResponseCache:
         owner: asyncio.Future[None],
         now: datetime,
         watermark: str | None,
+        key: bytes | None = None,
         payload: bytes | None = None,
+        expiry: Any = _UNSET,
     ) -> None:
-        key = canonical_json_bytes(identity)
+        if key is None:
+            key = canonical_json_bytes(identity)
         if payload is None:
             payload = canonical_json_bytes(response)
-        warning_expiry = active_warning_expiry(response)
-        origin_expiry = origin_context_expiry(response)
-        expires_at = min(
-            now + self.max_age,
-            warning_expiry or now + self.max_age,
-            origin_expiry or now + self.max_age,
-        )
+        if expiry is _UNSET:
+            warning_expiry = active_warning_expiry(response)
+            origin_expiry = origin_context_expiry(response)
+            expires_at = min(
+                now + self.max_age,
+                warning_expiry or now + self.max_age,
+                origin_expiry or now + self.max_age,
+            )
+        else:
+            expires_at = (
+                min(now + self.max_age, expiry) if expiry is not None else now + self.max_age
+            )
         with self._lock:
             if self._inflight.get(key) is not owner:
                 return

@@ -394,6 +394,9 @@ def project_summary(document: dict, expected_artifact: dict, *, now: datetime) -
         valid_until = updated + timedelta(seconds=contract.MAX_AGE_SECONDS)
         if origin_valid_until is not None:
             valid_until = min(valid_until, origin_valid_until)
+        for warning in document.get("preliminary_warnings") or ():
+            if warning.get("state") == "active" and isinstance(warning.get("expires_at"), str):
+                valid_until = min(valid_until, parse_timestamp(warning["expires_at"]))
         stale = now >= valid_until
         result = {
             "summary_schema_version": contract.VERSION,

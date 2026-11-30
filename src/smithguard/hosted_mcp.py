@@ -7,8 +7,9 @@ import ipaddress
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any
@@ -31,6 +32,9 @@ from smithguard.bulletin_contract import MCP_INPUTS as BULLETIN_INPUTS
 from smithguard.identifiers import parse_timestamp, strict_json_loads
 
 MCP_PATH = "/mcp"
+MCP_REQUEST_OWNER: ContextVar[dict[str, Any] | None] = ContextVar(
+    "smithguard_mcp_owner", default=None
+)
 MCP_TRANSPORT_METHODS = frozenset({"POST", "GET", "DELETE", "OPTIONS"})
 MCP_MAX_REQUEST_BYTES = 16_384
 MCP_MAX_DOCUMENT_BYTES = 1_048_576
@@ -324,6 +328,7 @@ class HostedMCP:
         trusted_proxy_header: bool,
         summary: bool = False,
         clock: Callable[[], datetime] | None = None,
+        refund_quota: Callable[[Any], Awaitable[None]] | None = None,
     ) -> None:
         self.api = api
         self.hosts = hosts
@@ -331,6 +336,7 @@ class HostedMCP:
         self.trusted_proxy_header = trusted_proxy_header
         self.summary = summary
         self.clock = clock or (lambda: datetime.now(UTC))
+        self.refund_quota = refund_quota
         self.path = summary_contract.MCP_PATH if summary else MCP_PATH
         self.tools = _summary_definitions() if summary else _tool_definitions(contract)
         self.validators = {
@@ -380,12 +386,25 @@ class HostedMCP:
                 tool["securitySchemes"] = [{"type": "noauth"}]
         return result
 
+    async def _refund_owner(self, owner: dict[str, Any] | None) -> None:
+        if (
+            isinstance(owner, dict)
+            and owner.get("completed")
+            and owner.get("reservation") is not None
+            and self.refund_quota is not None
+        ):
+            owner["completed"] = False
+            with suppress(Exception):
+                await self.refund_quota(owner["reservation"])
+
     async def call_tool(
         self, context: Any, params: types.CallToolRequestParams
     ) -> types.CallToolResult:
         path = summary_contract.REST_PATH if self.summary else TOOL_PATHS.get(params.name, MCP_PATH)
+        mcp_owner: dict[str, Any] | None = None
 
-        def failure(code: str, *, retryable: bool = False) -> types.CallToolResult:
+        async def fail(code: str, *, retryable: bool = False) -> types.CallToolResult:
+            await self._refund_owner(mcp_owner)
             if self.summary:
                 return _summary_result(
                     summary_contract.error_document(code, retryable=retryable), is_error=True
@@ -395,11 +414,14 @@ class HostedMCP:
         arguments = params.arguments or {}
         validator = self.validators.get(params.name)
         if validator is None or not validator.is_valid(arguments):
-            return failure("invalid_tool_arguments")
+            return await fail("invalid_tool_arguments")
         try:
             request = context.request
             if not isinstance(request, Request):
-                return failure("request_context_unavailable", retryable=True)
+                return await fail("request_context_unavailable", retryable=True)
+            candidate_owner = request.scope.get("_smithguard_mcp_owner")
+            if isinstance(candidate_owner, dict):
+                mcp_owner = candidate_owner
             if params.name == "get_verification_key" and "public_key_id" in arguments:
                 path = "/v1/public-keys/" + arguments["public_key_id"] + ".json"
             headers = {}
@@ -407,28 +429,36 @@ class HostedMCP:
                 headers["X-Forwarded-For"] = request.headers["x-forwarded-for"]
             client = (request.client.host, request.client.port) if request.client else None
             transport = httpx.ASGITransport(app=self.api, client=client, raise_app_exceptions=False)
-            async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_SOURCE) as internal:
-                if params.name == "assess_public_artifact" or self.summary:
-                    response = await internal.post(path, json=arguments, headers=headers)
-                else:
-                    query = (
-                        arguments if params.name in {"get_emerging_leads", *BULLETIN_INPUTS} else {}
-                    )
-                    if params.name == "get_bulletin":
-                        path = path.replace("{identity}", arguments["identity"])
-                        query = {
-                            key: value for key, value in arguments.items() if key != "identity"
-                        }
-                    response = await internal.get(path, params=query, headers=headers)
+            token = MCP_REQUEST_OWNER.set(mcp_owner)
+            try:
+                async with httpx.AsyncClient(
+                    transport=transport, base_url=PUBLIC_SOURCE
+                ) as internal:
+                    if params.name == "assess_public_artifact" or self.summary:
+                        response = await internal.post(path, json=arguments, headers=headers)
+                    else:
+                        query = (
+                            arguments
+                            if params.name in {"get_emerging_leads", *BULLETIN_INPUTS}
+                            else {}
+                        )
+                        if params.name == "get_bulletin":
+                            path = path.replace("{identity}", arguments["identity"])
+                            query = {
+                                key: value for key, value in arguments.items() if key != "identity"
+                            }
+                        response = await internal.get(path, params=query, headers=headers)
+            finally:
+                MCP_REQUEST_OWNER.reset(token)
             if len(response.content) > (
                 summary_contract.MAX_BYTES if self.summary else MCP_MAX_DOCUMENT_BYTES
             ):
-                return failure(
+                return await fail(
                     "summary_limit_exceeded" if self.summary else "tool_response_limit_exceeded"
                 )
             document = strict_json_loads(response.content)
             if not isinstance(document, dict):
-                return failure("tool_response_invalid")
+                return await fail("tool_response_invalid")
             if self.summary:
                 validator = (
                     summary_contract.ERROR_VALIDATOR
@@ -436,16 +466,28 @@ class HostedMCP:
                     else summary_contract.SUMMARY_VALIDATOR
                 )
                 if not validator.is_valid(document):
-                    return failure("summary_unavailable")
-                if not response.is_error:
-                    expiry_box = request.scope.get("_smithguard_mcp_expiry")
-                    if isinstance(expiry_box, list):
-                        expiry_box[0] = _mcp_document_expiry(document, summary=True)
+                    return await fail("summary_unavailable")
+                if response.is_error:
+                    await self._refund_owner(mcp_owner)
+                elif mcp_owner is not None:
+                    doc_exp = _mcp_document_expiry(document, summary=True)
+                    prev_exp = mcp_owner.get("expiry")
+                    mcp_owner["expiry"] = (
+                        min(prev_exp, doc_exp)
+                        if prev_exp is not None and doc_exp is not None
+                        else (prev_exp or doc_exp)
+                    )
                 return _summary_result(document, is_error=response.is_error)
-            if params.name == "assess_public_artifact" and not response.is_error:
-                expiry_box = request.scope.get("_smithguard_mcp_expiry")
-                if isinstance(expiry_box, list):
-                    expiry_box[0] = _mcp_document_expiry(document, summary=False)
+            if response.is_error:
+                await self._refund_owner(mcp_owner)
+            elif params.name == "assess_public_artifact" and mcp_owner is not None:
+                doc_exp = _mcp_document_expiry(document, summary=False)
+                prev_exp = mcp_owner.get("expiry")
+                mcp_owner["expiry"] = (
+                    min(prev_exp, doc_exp)
+                    if prev_exp is not None and doc_exp is not None
+                    else (prev_exp or doc_exp)
+                )
             return _tool_result(
                 document,
                 path,
@@ -454,7 +496,7 @@ class HostedMCP:
             )
         except Exception:
             # Never send exception messages, arguments, reprs or tracebacks to the SDK.
-            return failure("tool_unavailable", retryable=True)
+            return await fail("tool_unavailable", retryable=True)
 
     def _valid_envelope(self, document: Any, headers: Any) -> bool:
         if not isinstance(document, dict) or set(document) - {"jsonrpc", "id", "method", "params"}:
@@ -580,6 +622,11 @@ class HostedMCP:
             await _rpc_error(503, -32603, "Hosted tool capacity exceeded")(scope, receive, send)
             return
         async with self.slots:
+            mcp_owner: dict[str, Any] = {
+                "reservation": None,
+                "completed": False,
+                "expiry": None,
+            }
             try:
                 async with asyncio.timeout(MCP_TIMEOUT_SECONDS):
                     body = bytearray()
@@ -601,8 +648,8 @@ class HostedMCP:
                         pending = [{"type": "http.request", "body": body_bytes, "more_body": False}]
                         messages: list[Any] = []
                         response_size = 0
-                        expiry_box: list[datetime | None] = [None]
-                        scope["_smithguard_mcp_expiry"] = expiry_box
+                        mcp_owner["expiry"] = None
+                        scope["_smithguard_mcp_owner"] = mcp_owner
 
                         async def replay(queue=pending):
                             return queue.pop() if queue else await receive()
@@ -621,15 +668,17 @@ class HostedMCP:
                         try:
                             await self.protocol(scope, replay, bounded_send)
                         finally:
-                            scope.pop("_smithguard_mcp_expiry", None)
-                        expiry = expiry_box[0]
+                            scope.pop("_smithguard_mcp_owner", None)
+                        expiry = mcp_owner["expiry"]
                         if expiry is None or self.clock() < expiry:
                             break
                 for message in messages:
                     await send(message)
             except (ValueError, TypeError, RecursionError, ValidationError):
+                await self._refund_owner(mcp_owner)
                 await _rpc_error(400, -32602, "Invalid hosted MCP request")(scope, receive, send)
             except Exception:
+                await self._refund_owner(mcp_owner)
                 await _rpc_error(503, -32603, "Hosted tool service unavailable")(
                     scope, receive, send
                 )

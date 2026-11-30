@@ -58,6 +58,7 @@ from smithguard.emerging_leads import publication_enabled
 from smithguard.feeds import SnapshotSigner
 from smithguard.hosted_mcp import (
     MCP_PATH,
+    MCP_REQUEST_OWNER,
     MCP_TRANSPORT_METHODS,
     HostedMCP,
     valid_browser_origin,
@@ -801,50 +802,73 @@ class _PublicAssessmentRuntime:
             raise CoverageReportUnavailable("initial coverage is not ready")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + PUBLIC_ASSESSMENT_TIMEOUT_SECONDS
-        stopped = Event()
-        # Set by the work, with no await after its last stopped check, once its answer
-        # is committed: the caller then gets that answer even if cleanup crosses the
-        # deadline, so a counted check never turns into a 503.
-        answer_ready = asyncio.Event()
-        work = asyncio.create_task(
-            self.assessment_work(
-                request,
-                deadline=deadline,
-                stopped=stopped,
-                query=query,
-                answer_ready=answer_ready,
-                summary=summary,
-            )
+        mcp_owner = MCP_REQUEST_OWNER.get()
+        quota_owner: dict[str, Any] = (
+            mcp_owner if mcp_owner is not None else {"reservation": None, "completed": False}
         )
-        self.owned_requests[work] = stopped
+        body_box: list[bytes | None] = [None]
+        while True:
+            stopped = Event()
+            # Set by the work, with no await after its last stopped check, once its answer
+            # is committed: the caller then gets that answer even if cleanup crosses the
+            # deadline, so a counted check never turns into a 503.
+            answer_ready = asyncio.Event()
+            expiry_box: list[datetime | None] = [None]
+            work = asyncio.create_task(
+                self.assessment_work(
+                    request,
+                    deadline=deadline,
+                    stopped=stopped,
+                    query=query,
+                    answer_ready=answer_ready,
+                    summary=summary,
+                    expiry_box=expiry_box,
+                    quota_owner=quota_owner,
+                    body_box=body_box,
+                )
+            )
+            self.owned_requests[work] = stopped
 
-        def finished(task: asyncio.Task[Response]) -> None:
-            self.owned_requests.pop(task, None)
-            if not task.cancelled():
-                error = task.exception()
-                if error is not None:
-                    if isinstance(error, CoverageReportUnavailable):
-                        LOGGER.info("Owned assessment unavailable type=%s", type(error).__name__)
-                    else:
-                        LOGGER.error("Owned assessment failed type=%s", type(error).__name__)
+            def finished(task: asyncio.Task[Response]) -> None:
+                self.owned_requests.pop(task, None)
+                if not task.cancelled():
+                    error = task.exception()
+                    if error is not None:
+                        if isinstance(error, CoverageReportUnavailable):
+                            LOGGER.info(
+                                "Owned assessment unavailable type=%s", type(error).__name__
+                            )
+                        else:
+                            LOGGER.error("Owned assessment failed type=%s", type(error).__name__)
 
-        work.add_done_callback(finished)
-        try:
-            async with asyncio.timeout_at(deadline):
-                return await asyncio.shield(work)
-        except TimeoutError:
-            # An answer that finished (or committed) as the deadline fired is
-            # delivered, never a 503; only cleanup can remain, which is bounded.
-            if work.done() and not work.cancelled() and work.exception() is None:
-                return work.result()
-            if answer_ready.is_set():
-                return await asyncio.shield(work)
-            # Otherwise the owned work sees ``stopped`` and refunds a counted check.
-            stopped.set()
-            return self.deadline_response()
-        except asyncio.CancelledError:
-            stopped.set()
-            raise
+            work.add_done_callback(finished)
+            try:
+                async with asyncio.timeout_at(deadline):
+                    response = await asyncio.shield(work)
+            except TimeoutError:
+                # An answer that finished (or committed) as the deadline fired is
+                # delivered, never a 503; only cleanup can remain, which is bounded.
+                if work.done() and not work.cancelled() and work.exception() is None:
+                    response = work.result()
+                elif answer_ready.is_set():
+                    response = await asyncio.shield(work)
+                else:
+                    # Otherwise the owned work sees ``stopped`` and refunds a counted check.
+                    stopped.set()
+                    return self.deadline_response()
+            except asyncio.CancelledError:
+                stopped.set()
+                raise
+            expiry = expiry_box[0]
+            if mcp_owner is not None:
+                mcp_owner["expiry"] = expiry
+            if expiry is None or self.local_clock() < expiry:
+                return response
+            if loop.time() >= deadline:
+                if quota_owner["completed"] and quota_owner["reservation"] is not None:
+                    await self.refund_owned(quota_owner["reservation"])
+                    quota_owner["completed"] = False
+                return self.deadline_response()
 
     async def read_request_body(self, request: Request, *, deadline: float) -> bytes | Response:
         if not _is_json_media_type(request.headers.get("content-type")):
@@ -965,7 +989,7 @@ class _PublicAssessmentRuntime:
         disconnect_task: list[asyncio.Task[None]],
         observe_disconnect: Callable[[], Coroutine[Any, Any, None]],
         stopped: Event,
-    ) -> Response | None:
+    ) -> tuple[Response, datetime | None] | None:
         """Project, serialize, and close disconnect watching before final expiry check."""
         projected = self.project_for_caller(cached, parsed_request, summary=summary)
         expiry = _response_expiry(projected)
@@ -1000,7 +1024,7 @@ class _PublicAssessmentRuntime:
         if expiry is not None and self.local_clock() >= expiry:
             disconnect_task[0] = asyncio.create_task(observe_disconnect())
             return None
-        return response
+        return response, expiry
 
     async def _finalize_owned_response(
         self,
@@ -1016,7 +1040,9 @@ class _PublicAssessmentRuntime:
         disconnect_task: list[asyncio.Task[None]],
         observe_disconnect: Callable[[], Coroutine[Any, Any, None]],
         stopped: Event,
-    ) -> tuple[Response, dict[str, Any], str | None, datetime, bytes]:
+    ) -> tuple[
+        Response, dict[str, Any], str | None, datetime, bytes, datetime | None, datetime | None
+    ]:
         """Serialize and close disconnect watching without yielding after the final expiry check."""
         while True:
             while (
@@ -1034,6 +1060,7 @@ class _PublicAssessmentRuntime:
                 output, headers={**self.response_headers, "Cache-Control": "no-store"}
             )
             cache_payload = canonical_json_bytes(result)
+            cache_exp = _response_expiry(result)
             check_active()
             expiry = _final_response_expiry(result, output, summary=summary)
             if expiry is not None and self.local_clock() >= expiry:
@@ -1048,9 +1075,61 @@ class _PublicAssessmentRuntime:
             expiry = _final_response_expiry(result, output, summary=summary)
             commit_now = self.local_clock()
             if expiry is None or commit_now < expiry:
-                return response, result, result_watermark, commit_now, cache_payload
+                return (
+                    response,
+                    result,
+                    result_watermark,
+                    commit_now,
+                    cache_payload,
+                    cache_exp,
+                    expiry,
+                )
             # Cutoff passed during disconnect cleanup: restore disconnect watching before retrying.
             disconnect_task[0] = asyncio.create_task(observe_disconnect())
+
+    async def _read_or_reuse_body(
+        self,
+        request: Request,
+        *,
+        query: bool,
+        deadline: float,
+        body_box: list[bytes | None] | None,
+    ) -> bytes | Response:
+        if query:
+            return b""
+        if body_box is not None and body_box[0] is not None:
+            return body_box[0]
+        body = await self.read_request_body(request, deadline=deadline)
+        if not isinstance(body, Response) and body_box is not None:
+            body_box[0] = body
+        return body
+
+    async def _cleanup_assessment_quota(
+        self,
+        *,
+        quota_reservation: Any,
+        quota_completed: bool,
+        delivered: bool,
+        quota_owner: dict[str, Any] | None,
+    ) -> None:
+        if quota_completed and not delivered and quota_reservation is not None:
+            try:
+                await self.refund_owned(quota_reservation)
+            except Exception as error:
+                LOGGER.error("Anonymous quota refund failed type=%s", type(error).__name__)
+            if quota_owner is not None:
+                quota_owner["completed"] = False
+            return
+        if (
+            quota_reservation is not None
+            and quota_reservation.status == "reserved"
+            and not quota_completed
+            and self.anonymous_quota is not None
+        ):
+            try:
+                await self.release_owned(quota_reservation)
+            except Exception as error:
+                LOGGER.error("Anonymous quota cleanup failed type=%s", type(error).__name__)
 
     async def assessment_work(
         self,
@@ -1061,6 +1140,9 @@ class _PublicAssessmentRuntime:
         query: bool = False,
         answer_ready: asyncio.Event | None = None,
         summary: bool = False,
+        expiry_box: list[datetime | None] | None = None,
+        quota_owner: dict[str, Any] | None = None,
+        body_box: list[bytes | None] | None = None,
     ) -> Response:
         loop = asyncio.get_running_loop()
 
@@ -1082,11 +1164,15 @@ class _PublicAssessmentRuntime:
                 self.service.get_source_coverage(session)
                 return assessment_watermark(session)
 
-        body = b"" if query else await self.read_request_body(request, deadline=deadline)
+        body = await self._read_or_reuse_body(
+            request, query=query, deadline=deadline, body_box=body_box
+        )
         if isinstance(body, Response):
             return body
-        quota_reservation = None
-        quota_completed = False
+        reused_quota = bool(quota_owner is not None and quota_owner["completed"])
+        quota_reservation = quota_owner["reservation"] if reused_quota and quota_owner else None
+        quota_completed = reused_quota
+        delivered = False
         singleflight_identity = None
         singleflight_leader = False
         pending = None
@@ -1101,6 +1187,7 @@ class _PublicAssessmentRuntime:
                 return rejection.response(self.response_headers)
             request.scope["smithguard_processing_started"] = self.usage.pressure.clock()
             singleflight_identity = identity
+            cache_key = canonical_json_bytes(identity)
             while True:
                 check_active()
                 watermark = await self.run_bounded(read_watermark, deadline=deadline, metadata=True)
@@ -1112,7 +1199,7 @@ class _PublicAssessmentRuntime:
                     loop=loop,
                 )
                 if cached is not None:
-                    response = await self._finalize_cached_response(
+                    cached_result = await self._finalize_cached_response(
                         cached,
                         parsed_request,
                         summary=summary,
@@ -1121,14 +1208,18 @@ class _PublicAssessmentRuntime:
                         observe_disconnect=observe_disconnect,
                         stopped=stopped,
                     )
-                    if response is None:
+                    if cached_result is None:
                         continue
+                    response, hit_expiry = cached_result
+                    if expiry_box is not None:
+                        expiry_box[0] = hit_expiry
+                    delivered = True
                     return response
                 if singleflight_leader:
                     break
                 async with asyncio.timeout_at(deadline):
                     await asyncio.shield(pending)
-            if self.anonymous_quota is not None:
+            if self.anonymous_quota is not None and not reused_quota:
 
                 def reserve_quota() -> Any:
                     check_active()
@@ -1188,7 +1279,8 @@ class _PublicAssessmentRuntime:
                 else result
             )
             if (
-                quota_reservation is not None
+                not reused_quota
+                and quota_reservation is not None
                 and quota_reservation.status == "reserved"
                 and self.anonymous_quota is not None
             ):
@@ -1199,48 +1291,51 @@ class _PublicAssessmentRuntime:
 
                 await asyncio.shield(loop.run_in_executor(self.quota_executor, complete_quota))
                 quota_completed = True
-            try:
-                # Quota I/O, JSON serialization, or disconnect cleanup can span a warning
-                # or source-freshness expiry. Recompute within the same reservation/accounting
-                # result; never extend expiry or yield after the final expiry check.
-                (
-                    response,
-                    result,
-                    result_watermark,
-                    commit_now,
-                    cache_payload,
-                ) = await self._finalize_owned_response(
-                    result,
-                    output,
-                    result_watermark,
-                    assess=assess,
-                    parsed_request=parsed_request,
-                    summary=summary,
-                    deadline=deadline,
-                    check_active=check_active,
-                    disconnect_task=disconnect_task,
-                    observe_disconnect=observe_disconnect,
-                    stopped=stopped,
-                )
-                if pending is None:
-                    raise RuntimeError("assessment completion has no retained owner")
-                self.assessment_responses.complete(
-                    identity,
-                    result,
-                    owner=pending,
-                    now=commit_now,
-                    watermark=result_watermark,
-                    payload=cache_payload,
-                )
-                singleflight_leader = False
-                if answer_ready is not None:
-                    answer_ready.set()
-            except BaseException:
-                # Any failure before the answer is committed (deadline, database,
-                # capacity) uncounts the completed check: no answer, no charge.
-                if quota_completed:
-                    await self.refund_owned(quota_reservation)
-                raise
+                if quota_owner is not None:
+                    quota_owner["reservation"] = quota_reservation
+                    quota_owner["completed"] = True
+            # Quota I/O, JSON serialization, or disconnect cleanup can span a warning
+            # or source-freshness expiry. Recompute within the same reservation/accounting
+            # result; never extend expiry or yield after the final expiry check.
+            (
+                response,
+                result,
+                result_watermark,
+                commit_now,
+                cache_payload,
+                cache_exp,
+                final_expiry,
+            ) = await self._finalize_owned_response(
+                result,
+                output,
+                result_watermark,
+                assess=assess,
+                parsed_request=parsed_request,
+                summary=summary,
+                deadline=deadline,
+                check_active=check_active,
+                disconnect_task=disconnect_task,
+                observe_disconnect=observe_disconnect,
+                stopped=stopped,
+            )
+            if pending is None:
+                raise RuntimeError("assessment completion has no retained owner")
+            self.assessment_responses.complete(
+                identity,
+                result,
+                owner=pending,
+                now=commit_now,
+                watermark=result_watermark,
+                key=cache_key,
+                payload=cache_payload,
+                expiry=cache_exp,
+            )
+            singleflight_leader = False
+            if expiry_box is not None:
+                expiry_box[0] = final_expiry
+            delivered = True
+            if answer_ready is not None:
+                answer_ready.set()
             return response
         except SummaryRejected as error:
             return _error_response(
@@ -1290,16 +1385,12 @@ class _PublicAssessmentRuntime:
                 headers=self.response_headers,
             )
         finally:
-            if (
-                quota_reservation is not None
-                and quota_reservation.status == "reserved"
-                and not quota_completed
-                and self.anonymous_quota is not None
-            ):
-                try:
-                    await self.release_owned(quota_reservation)
-                except Exception as error:
-                    LOGGER.error("Anonymous quota cleanup failed type=%s", type(error).__name__)
+            await self._cleanup_assessment_quota(
+                quota_reservation=quota_reservation,
+                quota_completed=quota_completed,
+                delivered=delivered,
+                quota_owner=quota_owner,
+            )
             if singleflight_leader and singleflight_identity is not None and pending is not None:
                 self.assessment_responses.abort(singleflight_identity, owner=pending)
             if not disconnect_task[0].done():
@@ -1669,6 +1760,7 @@ def create_public_beta_app(
         hosts={allowed_host, *PUBLIC_API_HOSTS},
         trusted_proxy_header=trusted_proxy_header,
         clock=local_clock,
+        refund_quota=runtime.refund_owned,
     )
     transport_route = hosted.route()
     local.router.routes.append(transport_route)
@@ -1679,6 +1771,7 @@ def create_public_beta_app(
         trusted_proxy_header=trusted_proxy_header,
         summary=True,
         clock=local_clock,
+        refund_quota=runtime.refund_owned,
     )
     # A second profile must not double the original MCP application's allowance.
     summaries.slots = hosted.slots
