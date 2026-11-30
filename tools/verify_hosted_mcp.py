@@ -567,10 +567,12 @@ def validate_summary_document(document, args):
             lane_expiry = origin_fresh_until(timestamp(lane["last_success_at"]))
             if lane_expiry > updated:
                 expected_valid_until = min(expected_valid_until, lane_expiry)
-    require(
-        timestamp(document["valid_until"]) == expected_valid_until,
-        "summary_expiry_changed",
-    )
+    actual_valid_until = timestamp(document["valid_until"])
+    omitted_warnings = document.get("omissions", {}).get("preliminary_warnings", 0)
+    if omitted_warnings:
+        require(actual_valid_until <= expected_valid_until, "summary_expiry_changed")
+    else:
+        require(actual_valid_until == expected_valid_until, "summary_expiry_changed")
     if document["assessment_freshness"] == "stale":
         require(document["check_state"] == "partial", "summary_stale_completion_claim")
     else:

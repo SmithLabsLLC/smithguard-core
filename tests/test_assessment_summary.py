@@ -3055,3 +3055,391 @@ def test_mcp_freshness_retry_reuses_burst_slot_and_refunds_daily_quota_on_failur
             "SELECT COUNT(*) FROM anonymous_assessment_quota WHERE state = 'complete'"
         ).fetchone()[0]
         assert completed_after_fail == 1  # Only the first delivered call remains counted.
+
+
+def test_already_counted_freshness_retry_succeeds_with_one_burst_slot_left(database, monkeypatch):
+    import asyncio
+    import time
+
+    from sqlalchemy.orm import sessionmaker
+
+    from smithguard import hosted_mcp
+    from smithguard.anonymous_quota import BURST_LIMIT, AnonymousQuotaStore
+    from smithguard.feeds import SnapshotSigner
+    from smithguard.origin_advisories import append_origin_advisory, normalize_origin_record
+    from smithguard.supplemental_store import append_snapshot
+    from tests.api_client import TestClient
+
+    records = []
+    with Session(database.engine) as session, session.begin():
+        for vuln_id, pkg in (
+            ("GO-2026-9971", "example.com/burstrest"),
+            ("GO-2026-9972", "example.com/burstmcp"),
+        ):
+            go_doc = {
+                "id": vuln_id,
+                "published": "2026-08-04T00:00:00Z",
+                "modified": "2026-08-05T00:00:00Z",
+                "aliases": [],
+                "database_specific": {
+                    "review_status": "REVIEWED",
+                    "url": f"https://pkg.go.dev/vuln/{vuln_id}",
+                },
+                "affected": [
+                    {
+                        "package": {"ecosystem": "Go", "name": pkg},
+                        "ranges": [
+                            {
+                                "type": "SEMVER",
+                                "events": [{"introduced": "1.0.0"}, {"fixed": "1.2.4"}],
+                            }
+                        ],
+                        "versions": ["1.2.3"],
+                    }
+                ],
+            }
+            go_rec = normalize_origin_record("go", canonical_json_bytes(go_doc))
+            appended = append_origin_advisory(
+                session,
+                record=go_rec,
+                evidence_id=f"gbsec:evidence:{vuln_id.lower()}",
+                governance_decision_id=f"gbsec:governance:{vuln_id.lower()}",
+                observed_at=NOW - timedelta(hours=30),
+            )
+            records.append((go_rec, appended))
+        append_snapshot(
+            session,
+            source_id=contract.GO_VULNDB,
+            mode="public",
+            state="complete",
+            observed_at=NOW - timedelta(hours=29, minutes=59, seconds=58),
+            source_as_of=NOW - timedelta(hours=30),
+            document={"source_url": records[0][0].canonical_url},
+            facts={
+                go_rec.upstream_record_id: {
+                    "source_sha256": go_rec.source_sha256,
+                    "license_expression": go_rec.license_expression,
+                    "attribution_urls": list(go_rec.attribution_urls),
+                    "context": dict(go_rec.context),
+                    "catalog_event_id": appended.catalog_event_id,
+                    "state": go_rec.state,
+                }
+                for go_rec, appended in records
+            },
+        )
+
+    clock_now = [NOW - timedelta(minutes=1)]
+    quota_store = AnonymousQuotaStore()
+    real_shield = asyncio.shield
+    shield_armed = [False]
+
+    async def ticking_shield(arg):
+        value = await real_shield(arg)
+        if shield_armed[0] and isinstance(value, api.Response) and value.status_code == 200:
+            shield_armed[0] = False
+            clock_now[0] = NOW + timedelta(seconds=5)
+        return value
+
+    monkeypatch.setattr(api.asyncio, "shield", ticking_shield)
+    real_summary_result = hosted_mcp._summary_result
+    mcp_armed = [False]
+
+    def ticking_summary_result(document, *, is_error):
+        if mcp_armed[0] and not is_error and document.get("assessment_freshness") == "fresh":
+            mcp_armed[0] = False
+            clock_now[0] = NOW + timedelta(seconds=5)
+        return real_summary_result(document, is_error=is_error)
+
+    monkeypatch.setattr(hosted_mcp, "_summary_result", ticking_summary_result)
+    app = api.create_public_beta_app(
+        session_factory=sessionmaker(database.engine),
+        signer=SnapshotSigner.ephemeral(),
+        base_url="https://api.smithguard.io",
+        clock=lambda: clock_now[0],
+        anonymous_quota_store=quota_store,
+        anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+        trusted_proxy_header=True,
+    )
+    with TestClient(
+        app,
+        base_url="https://api.smithguard.io",
+        client=("127.0.0.1", 50000),
+        headers={"X-Forwarded-For": "8.8.8.8"},
+    ) as client:
+        for _ in range(100):
+            if client.get("/v1/coverage.json").status_code == 200:
+                break
+            time.sleep(0.02)
+
+        # Earlier in the same UTC day, both coordinates were already counted in daily quota.
+        c_rest = {"ecosystem": "go", "name": "example.com/burstrest", "version": "1.2.3"}
+        c_mcp = {"ecosystem": "go", "name": "example.com/burstmcp", "version": "1.2.3"}
+        assert client.post(contract.REST_PATH, json=c_rest).status_code == 200
+        assert client.post(contract.REST_PATH, json=c_mcp).status_code == 200
+
+        # Advance past the 10-second burst window and past the 5-minute cache TTL?
+        # Clear response cache via a fresh app sharing the exact same quota_store.
+        clock_now[0] = NOW
+
+    app2 = api.create_public_beta_app(
+        session_factory=sessionmaker(database.engine),
+        signer=SnapshotSigner.ephemeral(),
+        base_url="https://api.smithguard.io",
+        clock=lambda: clock_now[0],
+        anonymous_quota_store=quota_store,
+        anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+        trusted_proxy_header=True,
+    )
+    with TestClient(
+        app2,
+        base_url="https://api.smithguard.io",
+        client=("127.0.0.1", 50000),
+        headers={"X-Forwarded-For": "8.8.8.8"},
+    ) as client2:
+        for _ in range(100):
+            if client2.get("/v1/coverage.json").status_code == 200:
+                break
+            time.sleep(0.02)
+
+        # Fill BURST_LIMIT - 1 burst slots so ONLY 1 burst slot remains for the REST retry.
+        for i in range(BURST_LIMIT - 1):
+            r = client2.post(
+                contract.REST_PATH,
+                json={"ecosystem": "npm", "name": f"burst-fill-rest-{i}", "version": "1.0.0"},
+            )
+            assert r.status_code == 200, (i, r.status_code)
+        shield_armed[0] = True
+        rest_retry = client2.post(contract.REST_PATH, json=c_rest)
+        assert shield_armed[0] is False
+        assert rest_retry.status_code == 200, rest_retry.text
+        rest_doc = rest_retry.json()
+        assert (
+            next(x for x in rest_doc["source_freshness"] if x["source_id"] == contract.GO_VULNDB)[
+                "freshness_state"
+            ]
+            == "stale"
+        )
+
+    # Now repeat for MCP with only 1 burst slot left in a fresh burst window.
+    clock_now[0] = NOW - timedelta(seconds=1)
+    app3 = api.create_public_beta_app(
+        session_factory=sessionmaker(database.engine),
+        signer=SnapshotSigner.ephemeral(),
+        base_url="https://api.smithguard.io",
+        clock=lambda: clock_now[0],
+        anonymous_quota_store=quota_store,
+        anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+        trusted_proxy_header=True,
+    )
+    with TestClient(
+        app3,
+        base_url="https://api.smithguard.io",
+        client=("127.0.0.1", 50000),
+        headers={"X-Forwarded-For": "8.8.8.8"},
+    ) as client3:
+        for _ in range(100):
+            if client3.get("/v1/coverage.json").status_code == 200:
+                break
+            time.sleep(0.02)
+
+        for i in range(BURST_LIMIT - 1):
+            r = client3.post(
+                contract.REST_PATH,
+                json={"ecosystem": "npm", "name": f"burst-fill-mcp-{i}", "version": "1.0.0"},
+            )
+            assert r.status_code == 200, (i, r.status_code)
+        mcp_armed[0] = True
+        mcp_retry = client3.post(
+            contract.MCP_PATH,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": contract.TOOL_NAME, "arguments": c_mcp},
+            },
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "MCP-Protocol-Version": "2025-11-25",
+            },
+        )
+        assert mcp_armed[0] is False
+        assert mcp_retry.status_code == 200, mcp_retry.text
+        mcp_doc = mcp_retry.json()["result"]["structuredContent"]
+        assert (
+            next(x for x in mcp_doc["source_freshness"] if x["source_id"] == contract.GO_VULNDB)[
+                "freshness_state"
+            ]
+            == "stale"
+        )
+
+
+def test_mcp_cancellation_during_response_preparation_and_transient_refund_failure(
+    database, monkeypatch
+):
+    import asyncio
+
+    from sqlalchemy.orm import sessionmaker
+
+    from smithguard import hosted_mcp
+    from smithguard.anonymous_quota import AnonymousQuotaStore
+    from smithguard.feeds import SnapshotSigner
+
+    async def run_cancellation_checks() -> None:
+        quota_store = AnonymousQuotaStore()
+        app = api.create_public_beta_app(
+            session_factory=sessionmaker(database.engine),
+            signer=SnapshotSigner.ephemeral(),
+            base_url="https://api.smithguard.io",
+            clock=lambda: NOW,
+            anonymous_quota_store=quota_store,
+            anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+            trusted_proxy_header=True,
+        )
+        scope_base = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "https",
+            "path": contract.MCP_PATH,
+            "raw_path": contract.MCP_PATH.encode(),
+            "query_string": b"",
+            "headers": [
+                (b"host", b"api.smithguard.io"),
+                (b"accept", b"application/json"),
+                (b"content-type", b"application/json"),
+                (b"mcp-protocol-version", b"2025-11-25"),
+                (b"x-forwarded-for", b"8.8.8.8"),
+            ],
+            "client": ("127.0.0.1", 50000),
+            "server": ("api.smithguard.io", 443),
+        }
+        cancel_target: list[asyncio.Task | None] = [None]
+        real_summary_result = hosted_mcp._summary_result
+
+        def cancelling_summary_result(document, *, is_error):
+            if not is_error and cancel_target[0] is not None:
+                cancel_target[0].cancel()
+                cancel_target[0] = None
+            return real_summary_result(document, is_error=is_error)
+
+        monkeypatch.setattr(hosted_mcp, "_summary_result", cancelling_summary_result)
+
+        async with app.router.lifespan_context(app):
+            for _ in range(100):
+                cov_msgs: list[dict] = []
+
+                async def cov_recv():
+                    return {"type": "http.request", "body": b"", "more_body": False}
+
+                async def cov_send(msg, out=cov_msgs):
+                    out.append(msg)
+
+                await app(
+                    {
+                        **scope_base,
+                        "method": "GET",
+                        "path": "/v1/coverage.json",
+                        "raw_path": b"/v1/coverage.json",
+                    },
+                    cov_recv,
+                    cov_send,
+                )
+                if any(m["type"] == "http.response.start" and m["status"] == 200 for m in cov_msgs):
+                    break
+                await asyncio.sleep(0.02)
+
+            # (a) Immediate cancellation during MCP response preparation refunds daily quota.
+            req_body_a = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": contract.TOOL_NAME,
+                        "arguments": {
+                            "ecosystem": "npm",
+                            "name": "cancel-refund-a",
+                            "version": "1.0.0",
+                        },
+                    },
+                }
+            ).encode()
+            sent_a: list[dict] = []
+            recv_a_done = [False]
+
+            async def recv_a():
+                if not recv_a_done[0]:
+                    recv_a_done[0] = True
+                    return {"type": "http.request", "body": req_body_a, "more_body": False}
+                await asyncio.Future()
+
+            async def send_a(msg):
+                sent_a.append(msg)
+
+            task_a = asyncio.create_task(app(scope_base, recv_a, send_a))
+            cancel_target[0] = task_a
+            with pytest.raises(asyncio.CancelledError):
+                await task_a
+            assert sent_a == []
+            rows_a = quota_store._connection.execute(
+                "SELECT COUNT(*) FROM anonymous_assessment_quota WHERE state = 'complete'"
+            ).fetchone()[0]
+            assert rows_a == 0
+
+            # (b) Transient refund store failure retains attempt identity and drains cleanly.
+            real_refund = api.AnonymousAssessmentQuota.refund
+            refund_attempts = [0]
+
+            def flaky_refund(self, reservation):
+                refund_attempts[0] += 1
+                if refund_attempts[0] == 1:
+                    raise RuntimeError("transient sqlite lock")
+                return real_refund(self, reservation)
+
+            monkeypatch.setattr(api.AnonymousAssessmentQuota, "refund", flaky_refund)
+            req_body_b = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": contract.TOOL_NAME,
+                        "arguments": {
+                            "ecosystem": "npm",
+                            "name": "cancel-refund-b",
+                            "version": "1.0.0",
+                        },
+                    },
+                }
+            ).encode()
+            sent_b: list[dict] = []
+            recv_b_done = [False]
+
+            async def recv_b():
+                if not recv_b_done[0]:
+                    recv_b_done[0] = True
+                    return {"type": "http.request", "body": req_body_b, "more_body": False}
+                await asyncio.Future()
+
+            async def send_b(msg):
+                sent_b.append(msg)
+
+            task_b = asyncio.create_task(app(scope_base, recv_b, send_b))
+            cancel_target[0] = task_b
+            with pytest.raises(asyncio.CancelledError):
+                await task_b
+            assert refund_attempts[0] >= 1
+            # Wait for background maintain_quota() to drain the retained pending refund.
+            for _ in range(40):
+                rows_b = quota_store._connection.execute(
+                    "SELECT COUNT(*) FROM anonymous_assessment_quota WHERE state = 'complete'"
+                ).fetchone()[0]
+                if rows_b == 0:
+                    break
+                await asyncio.sleep(0.1)
+            assert rows_b == 0
+            assert refund_attempts[0] >= 2
+
+    asyncio.run(run_cancellation_checks())

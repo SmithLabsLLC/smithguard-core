@@ -329,3 +329,69 @@ def test_go_over_eight_credited_incidents_returns_summary_limit_exceeded(databas
         result = mcp.json()["result"]
         assert result["isError"] is True
         assert result["structuredContent"]["error"]["code"] == "summary_limit_exceeded"
+
+
+def test_verifier_accepts_warning_shortened_valid_until_and_enforces_bounds(database):
+    from copy import deepcopy
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy.orm import Session, sessionmaker
+
+    from smithguard import api
+    from smithguard.anonymous_quota import AnonymousQuotaStore
+    from smithguard.feeds import SnapshotSigner
+    from smithguard.identifiers import timestamp
+    from smithguard.signals import (
+        WARNING_LIFETIME,
+        PreliminaryWarningDraft,
+        create_preliminary_warning,
+    )
+    from tests.api_client import TestClient
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    reviewed_at = now - WARNING_LIFETIME + timedelta(seconds=60)
+    with Session(database.engine) as session, session.begin():
+        create_preliminary_warning(
+            session,
+            draft=PreliminaryWarningDraft(
+                title="Synthetic warning shortens valid_until in verifier check",
+                claim="An active warning expires before the default 15-minute summary window.",
+                affected_artifacts=("npm:verifier-warn-pkg@1.0.0",),
+                source_urls=("https://example.net/verifier-warn",),
+                evidence_class="web_only",
+                independent_source_clusters=1,
+                observed_at=reviewed_at,
+                reviewer_id="reviewer:api-test",
+            ),
+            reviewed_at=reviewed_at,
+        )
+    app = api.create_public_beta_app(
+        session_factory=sessionmaker(database.engine),
+        signer=SnapshotSigner.ephemeral(),
+        base_url="https://api.smithguard.io",
+        clock=lambda: now,
+        anonymous_quota_store=AnonymousQuotaStore(),
+        anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+    )
+    coord = {"ecosystem": "npm", "name": "verifier-warn-pkg", "version": "1.0.0"}
+    with TestClient(app, base_url="https://api.smithguard.io", client=("8.8.8.8", 50000)) as client:
+        resp = client.post(summary_contract.REST_PATH, json=coord)
+        assert resp.status_code == 200, resp.text
+        doc = resp.json()
+
+    assert doc["omissions"]["preliminary_warnings"] == 1
+    verifier.validate_summary_document(doc, coord)
+
+    # Extending past the known upper bound must still fail.
+    extended = deepcopy(doc)
+    extended["valid_until"] = timestamp(
+        now + timedelta(seconds=summary_contract.MAX_AGE_SECONDS + 120)
+    )
+    with pytest.raises(verifier.Refusal, match="summary_expiry_changed"):
+        verifier.validate_summary_document(extended, coord)
+
+    # Without an omitted preliminary warning, an unexplained earlier cutoff must fail.
+    unexplained = deepcopy(doc)
+    unexplained["omissions"]["preliminary_warnings"] = 0
+    with pytest.raises(verifier.Refusal, match="summary_expiry_changed"):
+        verifier.validate_summary_document(unexplained, coord)

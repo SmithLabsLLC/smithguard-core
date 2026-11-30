@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import sys
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import AsyncIterator, Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
@@ -495,6 +495,7 @@ class _PublicAssessmentRuntime:
         self.max_requests = 16 * PUBLIC_ASSESSMENT_CONCURRENCY
         self.owned_requests: dict[asyncio.Task[Response], Event] = {}
         self.pending_releases: list[tuple[QuotaReservation, asyncio.Future[None]]] = []
+        self.pending_refunds: deque[QuotaReservation] = deque(maxlen=1024)
         self.release_drainer: asyncio.Task[None] | None = None
         self.bounded_read_waiters = 0
         self.closing = False
@@ -526,10 +527,38 @@ class _PublicAssessmentRuntime:
                     future.set_result(None)
             await asyncio.sleep(0)
 
-    async def refund_owned(self, reservation: Any) -> None:
-        """Uncount a completed check whose answer never reached the caller."""
-        if reservation is None or self.anonymous_quota is None:
+    def _enqueue_pending_refund(self, reservation: QuotaReservation) -> None:
+        if reservation not in self.pending_refunds:
+            self.pending_refunds.append(reservation)
+
+    async def _drain_pending_refunds(self) -> None:
+        if self.anonymous_quota is None or not self.pending_refunds:
             return
+        loop = asyncio.get_running_loop()
+        for _ in range(len(self.pending_refunds)):
+            reservation = self.pending_refunds.popleft()
+            try:
+                await asyncio.shield(
+                    loop.run_in_executor(
+                        self.quota_executor, self.anonymous_quota.refund, reservation
+                    )
+                )
+            except Exception as error:
+                self._enqueue_pending_refund(reservation)
+                LOGGER.error("Anonymous quota pending refund failed type=%s", type(error).__name__)
+                return
+            except asyncio.CancelledError:
+                self._enqueue_pending_refund(reservation)
+                raise
+
+    async def refund_owned(self, reservation: Any) -> bool:
+        """Uncount a completed check whose answer never reached the caller.
+
+        Returns True once the store confirmed deletion; retains the reservation
+        for bounded retry if a transient store failure or cancellation interrupts it.
+        """
+        if reservation is None or self.anonymous_quota is None:
+            return True
         loop = asyncio.get_running_loop()
         try:
             await asyncio.shield(
@@ -537,6 +566,13 @@ class _PublicAssessmentRuntime:
             )
         except Exception as error:
             LOGGER.error("Anonymous quota refund failed type=%s", type(error).__name__)
+            self._enqueue_pending_refund(reservation)
+            return False
+        except asyncio.CancelledError:
+            self._enqueue_pending_refund(reservation)
+            raise
+        await self._drain_pending_refunds()
+        return True
 
     async def release_owned(self, reservation: QuotaReservation) -> None:
         future = asyncio.get_running_loop().create_future()
@@ -595,6 +631,7 @@ class _PublicAssessmentRuntime:
     async def maintain_quota(self) -> None:
         while True:
             try:
+                await self._drain_pending_refunds()
                 pending = asyncio.get_running_loop().run_in_executor(
                     self.quota_executor,
                     partial(self.anonymous_quota.cleanup, now=self.local_clock()),
@@ -804,7 +841,9 @@ class _PublicAssessmentRuntime:
         deadline = loop.time() + PUBLIC_ASSESSMENT_TIMEOUT_SECONDS
         mcp_owner = MCP_REQUEST_OWNER.get()
         quota_owner: dict[str, Any] = (
-            mcp_owner if mcp_owner is not None else {"reservation": None, "completed": False}
+            mcp_owner
+            if mcp_owner is not None
+            else {"reservation": None, "completed": False, "burst_admitted": False}
         )
         body_box: list[bytes | None] = [None]
         while True:
@@ -858,6 +897,12 @@ class _PublicAssessmentRuntime:
                     return self.deadline_response()
             except asyncio.CancelledError:
                 stopped.set()
+                if (
+                    quota_owner["completed"]
+                    and quota_owner["reservation"] is not None
+                    and await self.refund_owned(quota_owner["reservation"])
+                ):
+                    quota_owner["completed"] = False
                 raise
             expiry = expiry_box[0]
             if mcp_owner is not None:
@@ -865,8 +910,11 @@ class _PublicAssessmentRuntime:
             if expiry is None or self.local_clock() < expiry:
                 return response
             if loop.time() >= deadline:
-                if quota_owner["completed"] and quota_owner["reservation"] is not None:
-                    await self.refund_owned(quota_owner["reservation"])
+                if (
+                    quota_owner["completed"]
+                    and quota_owner["reservation"] is not None
+                    and await self.refund_owned(quota_owner["reservation"])
+                ):
                     quota_owner["completed"] = False
                 return self.deadline_response()
 
@@ -1113,11 +1161,12 @@ class _PublicAssessmentRuntime:
         quota_owner: dict[str, Any] | None,
     ) -> None:
         if quota_completed and not delivered and quota_reservation is not None:
+            refunded = False
             try:
-                await self.refund_owned(quota_reservation)
+                refunded = await self.refund_owned(quota_reservation)
             except Exception as error:
                 LOGGER.error("Anonymous quota refund failed type=%s", type(error).__name__)
-            if quota_owner is not None:
+            if refunded and quota_owner is not None:
                 quota_owner["completed"] = False
             return
         if (
@@ -1170,6 +1219,9 @@ class _PublicAssessmentRuntime:
         if isinstance(body, Response):
             return body
         reused_quota = bool(quota_owner is not None and quota_owner["completed"])
+        burst_admitted = bool(
+            quota_owner is not None and (quota_owner.get("burst_admitted") or reused_quota)
+        )
         quota_reservation = quota_owner["reservation"] if reused_quota and quota_owner else None
         quota_completed = reused_quota
         delivered = False
@@ -1219,7 +1271,7 @@ class _PublicAssessmentRuntime:
                     break
                 async with asyncio.timeout_at(deadline):
                     await asyncio.shield(pending)
-            if self.anonymous_quota is not None and not reused_quota:
+            if self.anonymous_quota is not None and not burst_admitted:
 
                 def reserve_quota() -> Any:
                     check_active()
@@ -1242,6 +1294,8 @@ class _PublicAssessmentRuntime:
                             (quota_reservation.reset_at - self.local_clock()).total_seconds()
                         ),
                     )
+                if quota_owner is not None:
+                    quota_owner["burst_admitted"] = True
 
             def assess() -> tuple[dict[str, Any], str | None]:
                 check_active()

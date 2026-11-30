@@ -328,7 +328,7 @@ class HostedMCP:
         trusted_proxy_header: bool,
         summary: bool = False,
         clock: Callable[[], datetime] | None = None,
-        refund_quota: Callable[[Any], Awaitable[None]] | None = None,
+        refund_quota: Callable[[Any], Awaitable[bool | None]] | None = None,
     ) -> None:
         self.api = api
         self.hosts = hosts
@@ -386,16 +386,22 @@ class HostedMCP:
                 tool["securitySchemes"] = [{"type": "noauth"}]
         return result
 
-    async def _refund_owner(self, owner: dict[str, Any] | None) -> None:
+    async def _refund_owner(self, owner: dict[str, Any] | None) -> bool:
         if (
             isinstance(owner, dict)
             and owner.get("completed")
             and owner.get("reservation") is not None
             and self.refund_quota is not None
         ):
-            owner["completed"] = False
-            with suppress(Exception):
-                await self.refund_quota(owner["reservation"])
+            try:
+                result = await self.refund_quota(owner["reservation"])
+            except Exception:
+                return False
+            refunded = True if result is None else bool(result)
+            if refunded:
+                owner["completed"] = False
+            return refunded
+        return True
 
     async def call_tool(
         self, context: Any, params: types.CallToolRequestParams
@@ -494,6 +500,9 @@ class HostedMCP:
                 is_error=response.is_error,
                 retry_after=response.headers.get("retry-after"),
             )
+        except asyncio.CancelledError:
+            await self._refund_owner(mcp_owner)
+            raise
         except Exception:
             # Never send exception messages, arguments, reprs or tracebacks to the SDK.
             return await fail("tool_unavailable", retryable=True)
@@ -625,8 +634,10 @@ class HostedMCP:
             mcp_owner: dict[str, Any] = {
                 "reservation": None,
                 "completed": False,
+                "burst_admitted": False,
                 "expiry": None,
             }
+            sent_start = False
             try:
                 async with asyncio.timeout(MCP_TIMEOUT_SECONDS):
                     body = bytearray()
@@ -673,12 +684,20 @@ class HostedMCP:
                         if expiry is None or self.clock() < expiry:
                             break
                 for message in messages:
+                    if message.get("type") == "http.response.start":
+                        sent_start = True
                     await send(message)
+            except asyncio.CancelledError:
+                if not sent_start:
+                    await self._refund_owner(mcp_owner)
+                raise
             except (ValueError, TypeError, RecursionError, ValidationError):
-                await self._refund_owner(mcp_owner)
+                if not sent_start:
+                    await self._refund_owner(mcp_owner)
                 await _rpc_error(400, -32602, "Invalid hosted MCP request")(scope, receive, send)
             except Exception:
-                await self._refund_owner(mcp_owner)
+                if not sent_start:
+                    await self._refund_owner(mcp_owner)
                 await _rpc_error(503, -32603, "Hosted tool service unavailable")(
                     scope, receive, send
                 )
