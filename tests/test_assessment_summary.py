@@ -3588,9 +3588,8 @@ def test_mcp_asgi_disconnect_and_failed_initial_send_refund_daily_quota(database
             ).fetchone()[0]
             assert rows_b == 0
 
-            # (c) Uvicorn-style silent discard on closed connection (send() returns None without
-            # raising while receive() emits http.disconnect) still refunds daily quota and
-            # omits the response body, with watcher cleanup running only after handoff.
+            # (c) Disconnect arriving during backpressure inside send(http.response.start)
+            # before send(http.response.body) still stops body send and refunds daily quota.
             body_c = json.dumps(
                 {
                     "jsonrpc": "2.0",
@@ -3620,10 +3619,8 @@ def test_mcp_asgi_disconnect_and_failed_initial_send_refund_daily_quota(database
             async def silent_discard_send(msg):
                 sent_c.append(msg)
                 if msg.get("type") == "http.response.start":
-                    # Mimic Uvicorn h11_impl.py:459-460: connection dropped just before send,
-                    # so send() returns silently while receive() yields http.disconnect.
                     silent_disc.set()
-                    return
+                    await asyncio.sleep(0)
 
             await app(scope_base, recv_c, silent_discard_send)
             assert [m["type"] for m in sent_c] == ["http.response.start"]
@@ -3632,8 +3629,8 @@ def test_mcp_asgi_disconnect_and_failed_initial_send_refund_daily_quota(database
             ).fetchone()[0]
             assert rows_c == 0
 
-            # (d) Normal connected handoff keeps disconnect watcher alive through initial send
-            # (zero watcher-cleanup await between expiry check and send(http.response.start)).
+            # (d) Normal connected handoff sends start and body back-to-back with zero
+            # intervening yields and keeps watcher cleanup strictly after handoff.
             body_d = json.dumps(
                 {
                     "jsonrpc": "2.0",
@@ -3649,8 +3646,9 @@ def test_mcp_asgi_disconnect_and_failed_initial_send_refund_daily_quota(database
                     },
                 }
             ).encode()
-            watcher_cancelled_before_start = [False]
-            start_sent = [False]
+            watcher_cancelled_before_body = [False]
+            body_sent = [False]
+            yielded_between_start_and_body = [False]
             recv_d_count = [0]
 
             async def recv_d():
@@ -3660,17 +3658,28 @@ def test_mcp_asgi_disconnect_and_failed_initial_send_refund_daily_quota(database
                 try:
                     await asyncio.Future()
                 except asyncio.CancelledError:
-                    if not start_sent[0]:
-                        watcher_cancelled_before_start[0] = True
+                    if not body_sent[0]:
+                        watcher_cancelled_before_body[0] = True
                     raise
+
+            loop = asyncio.get_running_loop()
 
             async def normal_send(msg):
                 if msg.get("type") == "http.response.start":
-                    start_sent[0] = True
+                    # Schedule a callback on the next loop tick: if send(body) runs without
+                    # an intervening sleep(0), body_sent is True before this callback runs.
+                    def check_no_yield():
+                        if not body_sent[0]:
+                            yielded_between_start_and_body[0] = True
+
+                    loop.call_soon(check_no_yield)
+                elif msg.get("type") == "http.response.body":
+                    body_sent[0] = True
 
             await app(scope_base, recv_d, normal_send)
-            assert start_sent[0] is True
-            assert watcher_cancelled_before_start[0] is False
+            assert body_sent[0] is True
+            assert watcher_cancelled_before_body[0] is False
+            assert yielded_between_start_and_body[0] is False
             rows_d = quota_store._connection.execute(
                 "SELECT COUNT(*) FROM anonymous_assessment_quota WHERE state = 'complete'"
             ).fetchone()[0]
