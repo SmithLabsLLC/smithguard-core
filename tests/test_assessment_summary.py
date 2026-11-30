@@ -3443,3 +3443,227 @@ def test_mcp_cancellation_during_response_preparation_and_transient_refund_failu
             assert refund_attempts[0] >= 2
 
     asyncio.run(run_cancellation_checks())
+
+
+def test_mcp_asgi_disconnect_and_failed_initial_send_refund_daily_quota(database, monkeypatch):
+    import asyncio
+
+    from sqlalchemy.orm import sessionmaker
+
+    from smithguard import hosted_mcp
+    from smithguard.anonymous_quota import AnonymousQuotaStore
+    from smithguard.feeds import SnapshotSigner
+
+    async def run_disconnect_and_send_checks() -> None:
+        quota_store = AnonymousQuotaStore()
+        app = api.create_public_beta_app(
+            session_factory=sessionmaker(database.engine),
+            signer=SnapshotSigner.ephemeral(),
+            base_url="https://api.smithguard.io",
+            clock=lambda: NOW,
+            anonymous_quota_store=quota_store,
+            anonymous_quota_secret=b"synthetic-public-quota-secret!!!",
+            trusted_proxy_header=True,
+        )
+        scope_base = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "https",
+            "path": contract.MCP_PATH,
+            "raw_path": contract.MCP_PATH.encode(),
+            "query_string": b"",
+            "headers": [
+                (b"host", b"api.smithguard.io"),
+                (b"accept", b"application/json"),
+                (b"content-type", b"application/json"),
+                (b"mcp-protocol-version", b"2025-11-25"),
+                (b"x-forwarded-for", b"8.8.8.8"),
+            ],
+            "client": ("127.0.0.1", 50000),
+            "server": ("api.smithguard.io", 443),
+        }
+        allow_disconnect = asyncio.Event()
+        real_summary_result = hosted_mcp._summary_result
+
+        def trigger_disconnect_on_summary(document, *, is_error):
+            if not is_error and document.get("artifact", {}).get("name") == "asgi-disc-pkg":
+                allow_disconnect.set()
+            return real_summary_result(document, is_error=is_error)
+
+        monkeypatch.setattr(hosted_mcp, "_summary_result", trigger_disconnect_on_summary)
+
+        async with app.router.lifespan_context(app):
+            for _ in range(100):
+                cov_msgs: list[dict] = []
+
+                async def cov_recv():
+                    return {"type": "http.request", "body": b"", "more_body": False}
+
+                async def cov_send(msg, out=cov_msgs):
+                    out.append(msg)
+
+                await app(
+                    {
+                        **scope_base,
+                        "method": "GET",
+                        "path": "/v1/coverage.json",
+                        "raw_path": b"/v1/coverage.json",
+                    },
+                    cov_recv,
+                    cov_send,
+                )
+                if any(m["type"] == "http.response.start" and m["status"] == 200 for m in cov_msgs):
+                    break
+                await asyncio.sleep(0.02)
+
+            # (a) Real ASGI http.disconnect before MCP hands off response refunds daily quota.
+            body_a = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": contract.TOOL_NAME,
+                        "arguments": {
+                            "ecosystem": "npm",
+                            "name": "asgi-disc-pkg",
+                            "version": "1.0.0",
+                        },
+                    },
+                }
+            ).encode()
+            sent_a: list[dict] = []
+            recv_count = [0]
+
+            async def recv_a():
+                recv_count[0] += 1
+                if recv_count[0] == 1:
+                    return {"type": "http.request", "body": body_a, "more_body": False}
+                await allow_disconnect.wait()
+                return {"type": "http.disconnect"}
+
+            async def send_a(msg):
+                sent_a.append(msg)
+
+            await app(scope_base, recv_a, send_a)
+            assert sent_a == []
+            rows_a = quota_store._connection.execute(
+                "SELECT COUNT(*) FROM anonymous_assessment_quota WHERE state = 'complete'"
+            ).fetchone()[0]
+            assert rows_a == 0
+
+            # (b) Failed initial send(http.response.start) still refunds daily quota.
+            body_b = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": contract.TOOL_NAME,
+                        "arguments": {
+                            "ecosystem": "npm",
+                            "name": "failed-send-pkg",
+                            "version": "1.0.0",
+                        },
+                    },
+                }
+            ).encode()
+            recv_b_done = [False]
+
+            async def recv_b():
+                if not recv_b_done[0]:
+                    recv_b_done[0] = True
+                    return {"type": "http.request", "body": body_b, "more_body": False}
+                await asyncio.Future()
+
+            async def failing_send(msg):
+                if msg.get("type") == "http.response.start":
+                    raise RuntimeError("socket closed before response start")
+
+            await app(scope_base, recv_b, failing_send)
+            rows_b = quota_store._connection.execute(
+                "SELECT COUNT(*) FROM anonymous_assessment_quota WHERE state = 'complete'"
+            ).fetchone()[0]
+            assert rows_b == 0
+
+    asyncio.run(run_disconnect_and_send_checks())
+
+
+def test_overlapping_refund_queue_drains_do_not_collide_or_raise_index_error(database):
+    import asyncio
+    import time
+
+    from sqlalchemy.orm import sessionmaker
+    from starlette.requests import Request
+
+    from smithguard.anonymous_quota import AnonymousAssessmentQuota, AnonymousQuotaStore
+    from smithguard.feeds import SnapshotSigner
+    from smithguard.service import SmithGuardService
+
+    async def run_overlap() -> None:
+        store = AnonymousQuotaStore()
+        quota = AnonymousAssessmentQuota(
+            secret=b"synthetic-public-quota-secret!!!",
+            store=store,
+            trusted_proxy_header=True,
+        )
+        service = SmithGuardService(
+            clock=lambda: NOW,
+            signer=SnapshotSigner.ephemeral(),
+            build_coverage_on_miss=False,
+        )
+        runtime = api._PublicAssessmentRuntime(
+            service=service,
+            anonymous_quota=quota,
+            local_clock=lambda: NOW,
+            session_factory=sessionmaker(database.engine),
+            response_headers={},
+        )
+        req = Request(
+            {
+                "type": "http",
+                "headers": [(b"x-forwarded-for", b"8.8.8.8")],
+                "client": ("127.0.0.1", 50000),
+            }
+        )
+        reservations = []
+        for idx in range(3):
+            res = quota.reserve(
+                request=req,
+                artifact_identity={"ecosystem": "npm", "name": f"overlap-{idx}", "version": "1.0"},
+                now=NOW,
+            )
+            assert res.status == "reserved"
+            quota.complete(res, now=NOW)
+            reservations.append(res)
+
+        real_refund = quota.refund
+
+        def slow_refund(res):
+            time.sleep(0.02)
+            return real_refund(res)
+
+        quota.refund = slow_refund  # type: ignore[method-assign]
+        runtime._enqueue_pending_refund(reservations[0])
+        runtime._enqueue_pending_refund(reservations[1])
+        try:
+            r1, r2, own_ok = await asyncio.gather(
+                runtime._drain_pending_refunds(),
+                runtime._drain_pending_refunds(),
+                runtime.refund_owned(reservations[2]),
+            )
+            assert r1 is None and r2 is None and own_ok is True
+            assert len(runtime.pending_refunds) == 0
+            remaining = store._connection.execute(
+                "SELECT COUNT(*) FROM anonymous_assessment_quota WHERE state = 'complete'"
+            ).fetchone()[0]
+            assert remaining == 0
+        finally:
+            runtime.quota_executor.shutdown(wait=True)
+            runtime.assessment_executor.shutdown(wait=True)
+            runtime.watermark_executor.shutdown(wait=True)
+            runtime.bulletin_executor.shutdown(wait=True)
+
+    asyncio.run(run_overlap())

@@ -496,6 +496,7 @@ class _PublicAssessmentRuntime:
         self.owned_requests: dict[asyncio.Task[Response], Event] = {}
         self.pending_releases: list[tuple[QuotaReservation, asyncio.Future[None]]] = []
         self.pending_refunds: deque[QuotaReservation] = deque(maxlen=1024)
+        self.refund_drain_lock = asyncio.Lock()
         self.release_drainer: asyncio.Task[None] | None = None
         self.bounded_read_waiters = 0
         self.closing = False
@@ -534,22 +535,29 @@ class _PublicAssessmentRuntime:
     async def _drain_pending_refunds(self) -> None:
         if self.anonymous_quota is None or not self.pending_refunds:
             return
-        loop = asyncio.get_running_loop()
-        for _ in range(len(self.pending_refunds)):
-            reservation = self.pending_refunds.popleft()
-            try:
-                await asyncio.shield(
-                    loop.run_in_executor(
-                        self.quota_executor, self.anonymous_quota.refund, reservation
+        if self.refund_drain_lock.locked():
+            return
+        async with self.refund_drain_lock:
+            loop = asyncio.get_running_loop()
+            for _ in range(len(self.pending_refunds)):
+                if not self.pending_refunds:
+                    return
+                reservation = self.pending_refunds.popleft()
+                try:
+                    await asyncio.shield(
+                        loop.run_in_executor(
+                            self.quota_executor, self.anonymous_quota.refund, reservation
+                        )
                     )
-                )
-            except Exception as error:
-                self._enqueue_pending_refund(reservation)
-                LOGGER.error("Anonymous quota pending refund failed type=%s", type(error).__name__)
-                return
-            except asyncio.CancelledError:
-                self._enqueue_pending_refund(reservation)
-                raise
+                except Exception as error:
+                    self._enqueue_pending_refund(reservation)
+                    LOGGER.error(
+                        "Anonymous quota pending refund failed type=%s", type(error).__name__
+                    )
+                    return
+                except asyncio.CancelledError:
+                    self._enqueue_pending_refund(reservation)
+                    raise
 
     async def refund_owned(self, reservation: Any) -> bool:
         """Uncount a completed check whose answer never reached the caller.
@@ -571,7 +579,8 @@ class _PublicAssessmentRuntime:
         except asyncio.CancelledError:
             self._enqueue_pending_refund(reservation)
             raise
-        await self._drain_pending_refunds()
+        with suppress(Exception):
+            await self._drain_pending_refunds()
         return True
 
     async def release_owned(self, reservation: QuotaReservation) -> None:

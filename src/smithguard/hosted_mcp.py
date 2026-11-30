@@ -638,6 +638,8 @@ class HostedMCP:
                 "expiry": None,
             }
             sent_start = False
+            disconnect_task: asyncio.Task[None] | None = None
+            disconnected = False
             try:
                 async with asyncio.timeout(MCP_TIMEOUT_SECONDS):
                     body = bytearray()
@@ -654,6 +656,16 @@ class HostedMCP:
                             scope, receive, send
                         )
                         return
+
+                    async def watch_disconnect() -> None:
+                        nonlocal disconnected
+                        while True:
+                            message = await receive()
+                            if message.get("type") == "http.disconnect":
+                                disconnected = True
+                                return
+
+                    disconnect_task = asyncio.create_task(watch_disconnect())
                     body_bytes = bytes(body)
                     while True:
                         pending = [{"type": "http.request", "body": body_bytes, "more_body": False}]
@@ -662,8 +674,11 @@ class HostedMCP:
                         mcp_owner["expiry"] = None
                         scope["_smithguard_mcp_owner"] = mcp_owner
 
-                        async def replay(queue=pending):
-                            return queue.pop() if queue else await receive()
+                        async def replay(queue=pending, watcher=disconnect_task):
+                            if queue:
+                                return queue.pop()
+                            await watcher
+                            return {"type": "http.disconnect"}
 
                         async def bounded_send(message, out=messages):
                             nonlocal response_size
@@ -680,13 +695,23 @@ class HostedMCP:
                             await self.protocol(scope, replay, bounded_send)
                         finally:
                             scope.pop("_smithguard_mcp_owner", None)
+                        if disconnected:
+                            await self._refund_owner(mcp_owner)
+                            return
                         expiry = mcp_owner["expiry"]
                         if expiry is None or self.clock() < expiry:
                             break
+                    if not disconnect_task.done():
+                        disconnect_task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await disconnect_task
+                    if disconnected:
+                        await self._refund_owner(mcp_owner)
+                        return
                 for message in messages:
+                    await send(message)
                     if message.get("type") == "http.response.start":
                         sent_start = True
-                    await send(message)
             except asyncio.CancelledError:
                 if not sent_start:
                     await self._refund_owner(mcp_owner)
@@ -698,6 +723,13 @@ class HostedMCP:
             except Exception:
                 if not sent_start:
                     await self._refund_owner(mcp_owner)
-                await _rpc_error(503, -32603, "Hosted tool service unavailable")(
-                    scope, receive, send
-                )
+                if not sent_start and not disconnected:
+                    with suppress(Exception):
+                        await _rpc_error(503, -32603, "Hosted tool service unavailable")(
+                            scope, receive, send
+                        )
+            finally:
+                if disconnect_task is not None and not disconnect_task.done():
+                    disconnect_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await disconnect_task
