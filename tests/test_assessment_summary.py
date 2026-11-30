@@ -3588,6 +3588,94 @@ def test_mcp_asgi_disconnect_and_failed_initial_send_refund_daily_quota(database
             ).fetchone()[0]
             assert rows_b == 0
 
+            # (c) Uvicorn-style silent discard on closed connection (send() returns None without
+            # raising while receive() emits http.disconnect) still refunds daily quota and
+            # omits the response body, with watcher cleanup running only after handoff.
+            body_c = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": contract.TOOL_NAME,
+                        "arguments": {
+                            "ecosystem": "npm",
+                            "name": "silent-discard-pkg",
+                            "version": "1.0.0",
+                        },
+                    },
+                }
+            ).encode()
+            silent_disc = asyncio.Event()
+            sent_c: list[dict] = []
+            recv_c_count = [0]
+
+            async def recv_c():
+                recv_c_count[0] += 1
+                if recv_c_count[0] == 1:
+                    return {"type": "http.request", "body": body_c, "more_body": False}
+                await silent_disc.wait()
+                return {"type": "http.disconnect"}
+
+            async def silent_discard_send(msg):
+                sent_c.append(msg)
+                if msg.get("type") == "http.response.start":
+                    # Mimic Uvicorn h11_impl.py:459-460: connection dropped just before send,
+                    # so send() returns silently while receive() yields http.disconnect.
+                    silent_disc.set()
+                    return
+
+            await app(scope_base, recv_c, silent_discard_send)
+            assert [m["type"] for m in sent_c] == ["http.response.start"]
+            rows_c = quota_store._connection.execute(
+                "SELECT COUNT(*) FROM anonymous_assessment_quota WHERE state = 'complete'"
+            ).fetchone()[0]
+            assert rows_c == 0
+
+            # (d) Normal connected handoff keeps disconnect watcher alive through initial send
+            # (zero watcher-cleanup await between expiry check and send(http.response.start)).
+            body_d = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": contract.TOOL_NAME,
+                        "arguments": {
+                            "ecosystem": "npm",
+                            "name": "no-pre-send-cancel-pkg",
+                            "version": "1.0.0",
+                        },
+                    },
+                }
+            ).encode()
+            watcher_cancelled_before_start = [False]
+            start_sent = [False]
+            recv_d_count = [0]
+
+            async def recv_d():
+                recv_d_count[0] += 1
+                if recv_d_count[0] == 1:
+                    return {"type": "http.request", "body": body_d, "more_body": False}
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    if not start_sent[0]:
+                        watcher_cancelled_before_start[0] = True
+                    raise
+
+            async def normal_send(msg):
+                if msg.get("type") == "http.response.start":
+                    start_sent[0] = True
+
+            await app(scope_base, recv_d, normal_send)
+            assert start_sent[0] is True
+            assert watcher_cancelled_before_start[0] is False
+            rows_d = quota_store._connection.execute(
+                "SELECT COUNT(*) FROM anonymous_assessment_quota WHERE state = 'complete'"
+            ).fetchone()[0]
+            assert rows_d == 1
+
     asyncio.run(run_disconnect_and_send_checks())
 
 

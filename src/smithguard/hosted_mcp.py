@@ -701,17 +701,23 @@ class HostedMCP:
                         expiry = mcp_owner["expiry"]
                         if expiry is None or self.clock() < expiry:
                             break
-                    if not disconnect_task.done():
-                        disconnect_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await disconnect_task
-                    if disconnected:
-                        await self._refund_owner(mcp_owner)
-                        return
                 for message in messages:
-                    await send(message)
                     if message.get("type") == "http.response.start":
+                        if disconnected:
+                            await self._refund_owner(mcp_owner)
+                            return
+                        await send(message)
+                        # Keep disconnect_task alive across the initial send so Uvicorn's
+                        # silent discard on a closed socket (before response_complete) is
+                        # still observed via http.disconnect and refunds daily quota.
+                        if not disconnect_task.done():
+                            await asyncio.sleep(0)
+                        if disconnected:
+                            await self._refund_owner(mcp_owner)
+                            return
                         sent_start = True
+                    else:
+                        await send(message)
             except asyncio.CancelledError:
                 if not sent_start:
                     await self._refund_owner(mcp_owner)
