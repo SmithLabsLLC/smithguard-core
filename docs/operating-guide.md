@@ -1,9 +1,11 @@
 # SmithGuard operating guide
 
 Original workflow validation: October 26, 2026, with client 0.1.0. This revision
-documents optional smithguard-client 0.1.1 and its assessment 2.5 compatibility;
-it does not renew that dated live validation. Package checks, live client
-qualification and hosted release activation have separate evidence.
+documents optional smithguard-client 0.1.3 and assessment schema 2.5.0
+compatibility (live hosted service verified emitting 2.5.0 on November 30, 2026);
+it does not renew that dated October 26 client 0.1.0 live validation. Package
+checks, live client qualification and hosted release activation have separate
+evidence.
 
 Use the hosted service to assess an explicitly selected public package coordinate.
 The optional client performs local orchestration; its assessment engine and
@@ -38,13 +40,16 @@ It rejects ambiguous JSON, unsupported formats, changed fields, wrong coordinate
 wrong key identity and invalid Ed25519 signatures. It does not verify a hand-picked
 summary. Public REST and hosted MCP return the same assessment contract.
 
-Client 0.1.1 recognizes assessment schemas 2.1.0 through 2.5.0 under the
-[versioned verification contract](verification-v1.md). In 2.5, each source report
-must state `current` or `historical_unresolved`, and each source-freshness row must
-include its unresolved-record count. A null count remains unknown. Older supported
+Client 0.1.3 is the current documented release; clients 0.1.1 through 0.1.3
+recognize assessment schemas 2.1.0 through 2.5.0 under the
+[versioned verification contract](verification-v1.md). In 2.5, each
+`incidents[].source_reports[]` entry must state `current` or
+`historical_unresolved`, and each `source_freshness[]` row must include its
+unresolved-record count. A null count remains unknown. Older supported
 signatures still verify, but absent source-state fields cannot qualify current
-patch advice. This compatibility does not claim that a hosted release emitting
-2.5 has been activated or that an older installed client has been upgraded.
+patch advice. The live hosted service emits assessment schema 2.5.0; clients
+predating 2.5.0 support (`0.1.0`) must be updated separately to verify and
+interpret 2.5.0 responses.
 
 - **Verified** means the signature matched the original response and expected key.
 - **Invalid** means a check failed; do not use the response as trusted evidence.
@@ -80,11 +85,19 @@ prove a published fix. A null or absent patch field does not mean no fix exists.
 A multi-branch list is not an instruction to install its greatest version.
 
 Before describing an exact candidate as suitable for application testing, require
-current verified original and candidate assessments from the same source revision,
-complete supported coverage, available registry state, no unresolved warnings or
-unknowns, explicit source fixes for every matched issue and branch, independently
-verified installed identity and reviewed application compatibility. The client
-helper returns no verified recommendation when these qualifications are absent.
+current verified original (`affected`) and candidate (`not_affected`) assessments
+with matching returned `feed_revision` values (note that per-answer attribution
+differences can keep `feed_revision` mismatched across fresh checks, causing the
+client to withhold a recommendation), complete supported coverage, available registry
+state, nonempty `source_freshness[]` with fresh/complete entries and
+`unresolved_record_count: 0` on both 2.5.0 assessments, no unresolved warnings or
+unknowns, `source_state_status: "current"` and explicit source fixes for every
+matched issue and branch on the original assessment (an empty candidate
+`incidents` list can qualify only when all of these other checks pass),
+independently verified installed identity and reviewed application compatibility.
+The client helper additionally compares only a newer, final (non-prerelease,
+non-dev, non-local) PyPI version of the same package from the same registry and
+returns no verified recommendation when any of these qualifications are absent.
 Even its positive outcome is only candidate_for_application_testing; it never
 chooses, downloads or installs an upgrade. Removal and vendor repair can be more
 appropriate than a version change for malicious or supplier-managed software.
@@ -116,7 +129,12 @@ Deduplicate exact coordinates while retaining every installation and relationshi
 Current assessment responses are Cache-Control: no-store. Keep original signed
 bodies in memory only. The client saves derived private reports and minimal
 progress references; resume rechecks every approved coordinate and never treats
-an earlier saved conclusion as current evidence. An interrupted run does not earn
+an earlier saved conclusion as current evidence. Resume also requires the same
+preview approval, tool version and disclosure policy; upgrading `smithguard-client`
+mid-run (for example, from 0.1.2 to 0.1.3) prevents resuming an earlier saved
+run, so start a fresh run without `--resume` using the existing approval if the
+recomputed preview hash still matches, or create and approve a new preview if it
+no longer matches. An interrupted run does not earn
 a fresh decision merely because time has passed.
 
 ## Read the local report

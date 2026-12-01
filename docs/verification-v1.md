@@ -60,8 +60,11 @@ Null means the count is unknown, not zero. Omitting either required field return
 Older supported answers may omit these fields and retain their original signed
 semantics. Do not insert defaults or rewrite them as 2.5.0. Their absent source-state
 provenance cannot qualify current patch advice: that separate helper requires
-explicit current reports and zero unresolved records in both compared answers.
-Signature verification alone does not establish those source qualifications.
+explicit `current` source reports on the original affected assessment and zero
+unresolved records across `source_freshness[]` on both compared 2.5.0 answers
+(an empty candidate `incidents` list is expected when no incidents apply to the
+candidate, while freshness and evidence checks still apply). Signature
+verification alone does not establish those source qualifications.
 
 Remove only the top-level `signature` member. Canonicalize **every other member**,
 including nested fields, using the rules above. Verify the detached Ed25519

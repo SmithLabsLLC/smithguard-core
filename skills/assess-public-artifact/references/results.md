@@ -1,9 +1,10 @@
 # Interpreting a SmithGuard answer
 
 The live tool schema and https://api.smithguard.io/openapi.json define the wire
-contract. This guide describes assessment schema 2.4.0 as checked October 26,
-2026; older retained signed answers may use earlier versions. Do not silently
-reinterpret an unknown future schema as 2.4.0. Preserve the service's values.
+contract. This guide describes assessment schema 2.5.0 as checked November 30,
+2026; older retained signed answers may use versions 2.1.0 through 2.4.0. Do not
+silently reinterpret an unknown future schema as 2.5.0. Preserve the service's
+values.
 
 ## Evidence result and project decision are different
 
@@ -61,7 +62,29 @@ does not itself authorize automatic blocking, removal or other disruptive action
 `fixed_versions` is a legacy compatibility list that can contain inferred range
 ends. Never call that list published fixes. Use explicit `source_fixed_versions`
 with each report's `fix_evidence`: package entry, range/branch, source field,
-patch-field state and applicability to the original request. Do not choose the
+patch-field state and applicability to the original request. In schema `2.5.0`,
+each `incidents[].source_reports[]` entry must include `source_state_status`
+(`current` or `historical_unresolved`; null or missing values fail schema `2.5.0`
+validation), and each `source_freshness[]` entry must include
+`unresolved_record_count` (a nonnegative integer or `null`, where `null` means
+unknown, not zero). Current fix advice checks both the original (`affected`) and candidate
+(`not_affected`) exact assessments: it requires explicit
+`incidents[].source_reports[].source_state_status: "current"` on the original
+affected assessment, a candidate `result` of `not_affected`, and a nonempty
+`source_freshness[]` list with fresh/complete entries and
+`unresolved_record_count: 0` (alongside coverage, registry, and completeness
+checks) on both compared `2.5.0` answers. Because the service omits incidents
+that do not apply to the candidate version, an empty candidate `incidents` list
+can be expected and still qualifies only when the candidate returns
+`not_affected` and passes all freshness and evidence checks (for example, an
+empty `incidents` list with a `possibly_affected` result from a preliminary
+warning does not qualify); `historical_unresolved`, missing/null provenance, or
+non-zero/null unresolved counts cannot supply current patch advice (while
+retaining their factual findings). Service-wide `get_coverage` separately exposes optional
+`source_lanes[].unresolved_record_count` context rather than exact-assessment
+patch qualification. Older supported answers (such as `2.4.0`) may omit these
+source-state fields and retain their original signed semantics, but absent
+legacy provenance cannot qualify current patch advice. Do not choose the
 largest version across unrelated branches. `range_bound_evidence` is a separate
 limit, not a patch. Empty explicit fixes mean no retained explicit fix, not proof
 that no patch exists. Keep `fix_evidence_incomplete` and

@@ -1,6 +1,6 @@
 # Install and maintain the SmithGuard skill
 
-Package version: 0.3.0. Instructions checked October 26, 2026.
+Package version: 0.4.0. Instructions checked November 30, 2026.
 
 There are two separate pieces: this skill folder teaches the workflow; a hosted
 MCP connection supplies live tools. No SmithGuard account or API key is required
@@ -24,6 +24,7 @@ For project-only use, place the folder in one of these documented locations:
 | --- | --- | --- | --- |
 | Codex local clients | `.agents/skills/assess-public-artifact/` | `~/.agents/skills/assess-public-artifact/` | `$assess-public-artifact` |
 | Claude Code local sessions | `.claude/skills/assess-public-artifact/` | `~/.claude/skills/assess-public-artifact/` | `/assess-public-artifact` |
+| Antigravity (`agy`) | `.agents/skills/assess-public-artifact/` | `~/.gemini/config/skills/assess-public-artifact/` | `/assess-public-artifact` |
 | Other Agent Skills-compatible harness | Use that harness's documented skill location | Use its documented scope | Use its documented invocation |
 
 Prefer project scope for a project-specific policy. Inspect an existing directory
@@ -34,8 +35,9 @@ skill/connection loading rules; installation in a local folder does not prove
 availability elsewhere. The generic standards-compatible layout is not a claim
 that every harness has been tested.
 
-The full SmithGuard plugin already bundles this same skill with a hosted connection.
-If that plugin is installed and active, do not add a second standalone copy. Its
+The full SmithGuard plugin bundles this skill with a hosted connection.
+If that plugin is installed and active, check the loaded skill version and
+update through your existing plugin rather than adding a second standalone copy. Its
 public-directory availability and platform acceptance are separate release states;
 this document does not claim a directory listing exists. A standalone skill ZIP is
 not a Claude plugin marketplace and must not be imported as one. ChatGPT hosted
@@ -79,7 +81,7 @@ remote Streamable HTTP connection with the same exact URL.
 
 ## Verify before relying on it
 
-1. Confirm the installed skill is visible, its version is 0.3.0, and all four
+1. Confirm the installed skill is visible, its version is 0.4.0, and all four
    reference files open from the installed folder. Confirm the actual loaded copy
    when multiple installations exist.
 2. Confirm the connection is active and the assessment/coverage tools are present.
@@ -124,6 +126,7 @@ Official references checked for these installation conventions:
 - https://learn.chatgpt.com/docs/extend/mcp
 - https://code.claude.com/docs/en/skills
 - https://code.claude.com/docs/en/mcp
+- https://antigravity.google/docs/skills
 - https://agentskills.io/specification
 
 ## Optional local client
@@ -135,4 +138,5 @@ README and the [operating guide](https://github.com/SmithLabsLLC/smithguard-core
 network disclosure are distinct approvals; no automatic home/repository scan,
 configuration change, package upgrade, local MCP server or private-data upload.
 The current skill's release qualification is dated and separate from historical
-0.2.0 harness observations; do not transfer an older test claim to an untested version.
+0.2.0 and 0.3.0 harness observations; do not transfer an older test claim to an
+untested version.

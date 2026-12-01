@@ -4,7 +4,7 @@ description: Use SmithGuard to check an explicitly selected public package at an
 license: Apache-2.0. See LICENSE.txt.
 metadata:
   author: Smith Labs, LLC
-  version: "0.3.0"
+  version: "0.4.0"
 ---
 
 # SmithGuard public artifact checks
@@ -59,7 +59,19 @@ unless installation is requested. Installing the skill alone does not connect MC
    identity, missing required fields, unknown schema or incomplete tool output
    is an unresolved check, not evidence for another artifact.
 5. Explain the exact `result`, relevant incident applicability, sources, dates,
-   limits and any source-listed fixed versions. `not_affected` is limited to
+   limits and any source-listed fixed versions. Under assessment schema `2.5.0`,
+   current patch advice requires the original (`affected`) assessment to have
+   `incidents[].source_reports[].source_state_status: "current"`, the candidate
+   assessment to return `not_affected`, and both compared assessments to include
+   a nonempty `source_freshness[]` list with fresh/complete entries and
+   `unresolved_record_count: 0` (alongside coverage, registry, and completeness
+   checks); an empty candidate `incidents` list can qualify only when the
+   candidate returns `not_affected` and passes all of those other checks, whereas
+   `historical_unresolved`, missing or null provenance (including omitted fields
+   on older answers), or non-zero/null unresolved counts cannot qualify current
+   fix advice. Service-wide `get_coverage`
+   `source_lanes[].unresolved_record_count` is separate context and optional in
+   the wire schema. `not_affected` is limited to
    evaluated evidence; `unknown` is never safe. A suggested fix is not permission
    to install it. Surface `preliminary_warnings` with their status, expiry and
    source links, and show `registry_state`, even on `not_affected`; follow

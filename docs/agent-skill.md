@@ -1,4 +1,42 @@
-# SmithGuard agent skill 0.3.0
+# SmithGuard agent skill 0.4.0
+
+The six-file instruction-only skill remains separate from the optional
+[Linux/Python client](../clients/python/README.md) and the compact
+[summary skill](../skills/assess-public-artifact-summary/SKILL.md). Version 0.4.0
+updates `skills/assess-public-artifact/` to describe live assessment schema
+`2.5.0` — specifically `incidents[].source_reports[].source_state_status`
+(`current` versus `historical_unresolved`) on the original affected assessment
+and `source_freshness[].unresolved_record_count` across both compared exact
+assessments (where an empty candidate `incidents` list can be expected when no
+incidents apply, separate from optional service-wide `get_coverage`
+`source_lanes[].unresolved_record_count` context) — aligning its patch-advice
+guidance with the [operating guide](operating-guide.md) and optional client
+`0.1.3`. It also documents Antigravity (`agy`) skill discovery paths and
+`/assess-public-artifact` invocation in
+[install.md](../skills/assess-public-artifact/references/install.md). Installing
+the skill does not install the client, approve local discovery, permit
+disclosure, connect hosted MCP or enable an automatic release gate.
+
+## November 30, 2026 checks for version 0.4.0
+
+Schema-contract parity and packaging checks for version 0.4.0 verified that all
+six files are present, version identifiers agree across the skill and docs, and
+documented schema `2.5.0` fields (`source_state_status` and
+`unresolved_record_count`) match `openapi-public-beta.json` and the live
+`https://api.smithguard.io/v1/artifacts/assess` schema version.
+
+No new multi-client LLM grading run was executed for version 0.4.0. The dated
+October 26 (`0.3.0`) and October 25 (`0.2.0`) harness observations below remain
+preserved historical evidence for those earlier versions; they are not
+transferred as fresh live-harness proof for version 0.4.0 or for Antigravity,
+cloud, mobile or IDE clients. Use a fresh check for every new decision.
+
+## Preserved version 0.3.0 qualification
+
+The following historical observations retain their original scope and dates.
+They are not reused as proof for version 0.4.0.
+
+# Historical SmithGuard agent skill 0.3.0
 
 The six-file instruction-only skill remains separate from the optional
 [Linux/Python client](../clients/python/README.md). Version 0.3.0 adds the narrow

@@ -18,8 +18,9 @@ and [coverage document](https://api.smithguard.io/v1/coverage.json).
 
 The [assess-public-artifact skill](skills/assess-public-artifact/SKILL.md) teaches an
 agent to check one explicitly selected public package or image through the hosted
-SmithGuard service. Version 0.3.0 includes installation, result interpretation,
-before-addition and before-deployment workflows, and opt-in project policy templates.
+SmithGuard service. Version 0.4.0 supports assessment schema 2.5.0 and includes
+installation, result interpretation, before-addition and before-deployment
+workflows, and opt-in project policy templates.
 Read the [installation guide](skills/assess-public-artifact/references/install.md)
 and [release notes](docs/agent-skill.md). Keep all six files together.
 
