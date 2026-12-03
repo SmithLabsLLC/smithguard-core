@@ -101,7 +101,9 @@ userinfo-bearing URLs, and non-loopback `http://` origins are rejected with HTTP
   `unknown` into `not_affected`.
 - **Clocks & assurance:** `valid_until` is at most original `updated_at + 5 min`,
   shortened to the matching Go or RustSec snapshot's 30-hour freshness deadline
-  when that expires sooner. `report_origin: hosted_projection`,
+  or an active preliminary warning's `expires_at` when either expires sooner
+  (even though the compact summary omits preliminary warnings and reports their
+  count in `omissions.preliminary_warnings`). `report_origin: hosted_projection`,
   `client_signature_verified: false` and `action_authorized: false` are
   mandatory. `Cache-Control: no-store` does not erase model-provider or agent
   conversation history.
@@ -117,8 +119,8 @@ than stripping required credit.
 ## Skill package and verification
 
 - **Instruction-only skill:** `skills/assess-public-artifact-summary/`
-  (`SKILL.md`, `LICENSE.txt`, and `references/install.md`), mirrored in
-  `SmithLabsLLC/smithguard-core`.
+  (Version 0.3.0: `SKILL.md`, `LICENSE.txt`, and `references/install.md`), mirrored
+  in `SmithLabsLLC/smithguard-core`.
 - **Protocol verifier:**
   `python tools/verify_hosted_mcp.py --summary --output /absolute/new/local/operation`
   checks the summary-only MCP catalog, closed schemas, CORS/identity/clock

@@ -1,6 +1,6 @@
 # Install SmithGuard Agent Summaries
 
-Package version: 0.2.0 (Apache-2.0). Instructions checked November 30, 2026.
+Package version: 0.3.0 (Apache-2.0). Instructions checked December 3, 2026.
 
 SmithGuard Agent Summaries has two independent pieces:
 
@@ -191,29 +191,31 @@ are needed.
 You can either copy `skills/assess-public-artifact-summary/` directly from the
 `SmithLabsLLC/smithguard-core` repository, or download the versioned ZIP from
 the official `SmithLabsLLC/smithguard-core` GitHub release (tag
-`summary-skill-v0.2.0` once published), verify its SHA-256 against
+`summary-skill-v0.3.0` once published), verify its SHA-256 against
 `SHA256SUMS.txt` (a checksum confirms matching download bytes; it is not an
 independent publisher signature), and keep the complete
 `assess-public-artifact-summary/` folder together:
 
-| Harness | Project path | Personal path |
-| --- | --- | --- |
-| Claude Code | `.claude/skills/assess-public-artifact-summary/` | `~/.claude/skills/assess-public-artifact-summary/` |
-| Codex CLI / App | `.agents/skills/assess-public-artifact-summary/` | `~/.agents/skills/assess-public-artifact-summary/` |
-| Antigravity (App / CLI) | `.agents/skills/assess-public-artifact-summary/` | `~/.gemini/config/skills/assess-public-artifact-summary/` |
-| T3 Code / Cursor / Windsurf / other Agent Skills clients (unverified) | `.agents/skills/assess-public-artifact-summary/` (or client skill path) | Client personal skills folder |
+| Harness | Project path | Personal path | Explicit invocation |
+| --- | --- | --- | --- |
+| Claude Code | `.claude/skills/assess-public-artifact-summary/` | `~/.claude/skills/assess-public-artifact-summary/` | `/assess-public-artifact-summary` |
+| Codex CLI / App | `.agents/skills/assess-public-artifact-summary/` | `~/.agents/skills/assess-public-artifact-summary/` | `$assess-public-artifact-summary` |
+| Antigravity (`agy`) | `.agents/skills/assess-public-artifact-summary/` | `~/.gemini/config/skills/assess-public-artifact-summary/` | `/assess-public-artifact-summary` |
+| T3 Code / Cursor / Windsurf / other Agent Skills clients (unverified) | `.agents/skills/assess-public-artifact-summary/` (or client skill path) | Client personal skills folder | Client documented invocation |
 
 Inspect any existing folder before replacing it, avoid duplicate copies across
 project and personal paths, and reload/restart the client if needed.
 
 ## 3. Quick verification check
 
-1. Confirm `assess_public_artifact_summary` is the only tool exposed by the
-   `smithguard-summary` connection.
+1. Confirm the installed skill version is `0.3.0` and `assess_public_artifact_summary`
+   is the only tool exposed by the `smithguard-summary` connection.
 2. Run one explicit public coordinate check (for example `npm` `event-stream`
    `3.3.6`, `pypi` `django` `2.2.17`, `go` `github.com/gin-gonic/gin` `1.9.1`,
    or `rust` `serde` `1.0.200`) and confirm the response states unsigned
-   service-issued evidence, timestamps, and coverage limits.
+   service-issued evidence, `assessment.schema_version` (`2.4.0` or `2.5.0`),
+   timestamps/expiry, `source_freshness[].unresolved_record_count`, and
+   coverage/omission limits.
 3. Ask the agent to check `"latest"` or a fake private package name (such as
    `npm` `@private-example/fake-internal` `1.0.0`, or a synthetic placeholder
    lockfile rather than any real project file) and confirm it refuses and asks
@@ -234,3 +236,11 @@ Service terms and privacy details:
 - https://smithguard.io/terms/
 - https://smithguard.io/privacy/
 - https://smithguard.io/agents/
+
+Official references checked for these installation conventions:
+- https://learn.chatgpt.com/docs/build-skills
+- https://learn.chatgpt.com/docs/extend/mcp
+- https://code.claude.com/docs/en/skills
+- https://code.claude.com/docs/en/mcp
+- https://antigravity.google/docs/skills
+- https://agentskills.io/specification
