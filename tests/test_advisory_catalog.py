@@ -1806,3 +1806,15 @@ def test_stored_short_artifact_version_is_one_version_not_a_series(
         assert len(lookup("1.2.0")) == 1
     assert exact_version_matches("rust", "1.2.5", "1.2") is None  # advisory reading
     assert exact_version_matches("rust", "1.2.5", "1.2", series=False) is False
+
+
+def test_equivalent_patch_spellings_are_stable_at_the_output_limit():
+    from types import SimpleNamespace
+
+    from smithguard.advisory_catalog import _fixed_versions
+
+    spellings = ["2." + ".".join(["0"] * count) for count in range(1, 24)]
+    ranges = [{"type": "GITHUB", "first_patched_version": value} for value in reversed(spellings)]
+    assert _fixed_versions("pypi", [SimpleNamespace(affected_ranges=ranges)]) == tuple(
+        sorted(spellings)[:20]
+    )

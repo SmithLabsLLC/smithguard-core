@@ -1,6 +1,6 @@
 # Install SmithGuard Agent Summaries
 
-Package version: 0.3.0 (Apache-2.0). Instructions checked December 3, 2026.
+Package version: 0.3.1 (Apache-2.0). Instructions checked December 7, 2026.
 
 SmithGuard Agent Summaries has two independent pieces:
 
@@ -27,18 +27,18 @@ All harnesses below use the exact same public read-only Streamable HTTP URL:
 Project-scoped (creates/updates `.mcp.json` in the current project):
 
 ```bash
-claude mcp add --transport http smithguard-summary --scope project https://api.smithguard.io/mcp/summaries
+claude mcp add --transport http smithguard-summaries --scope project https://api.smithguard.io/mcp/summaries
 ```
 
 User-scoped (available across projects):
 
 ```bash
-claude mcp add --transport http smithguard-summary --scope user https://api.smithguard.io/mcp/summaries
+claude mcp add --transport http smithguard-summaries --scope user https://api.smithguard.io/mcp/summaries
 ```
 
 ### Claude Desktop and Claude.ai
 
-In **Settings -> Connectors -> Add custom connector**, enter:
+In **Customize -> Connectors (individual) or Organization settings -> Connectors (authorized workspace owner) -> Add custom connector**, enter:
 - Name: `SmithGuard Summary`
 - Remote MCP server URL: `https://api.smithguard.io/mcp/summaries`
 - Authentication: None (public read-only)
@@ -48,13 +48,13 @@ In **Settings -> Connectors -> Add custom connector**, enter:
 User-scoped via CLI:
 
 ```bash
-codex mcp add smithguard-summary --url https://api.smithguard.io/mcp/summaries
+codex mcp add smithguard-summaries --url https://api.smithguard.io/mcp/summaries
 ```
 
 Or merge into `.codex/config.toml` (project or `~/.codex/config.toml`):
 
 ```toml
-[mcp_servers.smithguard-summary]
+[mcp_servers.smithguard-summaries]
 url = "https://api.smithguard.io/mcp/summaries"
 ```
 
@@ -67,7 +67,7 @@ url = "https://api.smithguard.io/mcp/summaries"
    remote MCP server pointing to `https://api.smithguard.io/mcp/summaries` with
    no authentication. If SmithGuard's tool schema changes later, refresh or
    reconnect the server in ChatGPT settings so ChatGPT reloads the schema.
-2. **ChatGPT Custom GPT Action:**
+2. **Legacy Custom GPT Action, for an existing editable, unmigrated GPT only.** Standard retirement is December 11, 2026. FedRAMP and qualifying Enterprise workspaces with an approved deferral may have until February 28, 2027. Check your account notice and [OpenAI’s retirement guidance](https://help.openai.com/en/articles/20001519-custom-gpt-retirement-and-migration-faq). New users should follow the remote MCP instructions above. If eligible:
    In the GPT Builder under **Configure -> Actions -> Import from URL**, paste:
    `https://api.smithguard.io/v1/openapi-summary.json`
    Set Authentication to **None** and link `https://smithguard.io/privacy/` as
@@ -80,7 +80,7 @@ Merge into your Antigravity MCP config (`mcp_config.json`):
 ```json
 {
   "mcpServers": {
-    "smithguard-summary": {
+    "smithguard-summaries": {
       "serverUrl": "https://api.smithguard.io/mcp/summaries"
     }
   }
@@ -99,7 +99,7 @@ Merge into `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global):
 ```json
 {
   "mcpServers": {
-    "smithguard-summary": {
+    "smithguard-summaries": {
       "url": "https://api.smithguard.io/mcp/summaries"
     }
   }
@@ -113,7 +113,7 @@ Merge into `~/.codeium/windsurf/mcp_config.json`:
 ```json
 {
   "mcpServers": {
-    "smithguard-summary": {
+    "smithguard-summaries": {
       "serverUrl": "https://api.smithguard.io/mcp/summaries"
     }
   }
@@ -127,7 +127,7 @@ Streamable HTTP in Gemini CLI uses `httpUrl` (not `url`, which Gemini CLI treats
 ```json
 {
   "mcpServers": {
-    "smithguard-summary": {
+    "smithguard-summaries": {
       "httpUrl": "https://api.smithguard.io/mcp/summaries"
     }
   }
@@ -141,7 +141,7 @@ Merge into Zed's `settings.json` under `context_servers`:
 ```json
 {
   "context_servers": {
-    "smithguard-summary": {
+    "smithguard-summaries": {
       "url": "https://api.smithguard.io/mcp/summaries"
     }
   }
@@ -155,7 +155,7 @@ Merge into `opencode.json` under `mcp`:
 ```json
 {
   "mcp": {
-    "smithguard-summary": {
+    "smithguard-summaries": {
       "type": "remote",
       "url": "https://api.smithguard.io/mcp/summaries"
     }
@@ -171,7 +171,7 @@ In Cline's `cline_mcp_settings.json`, set `"type": "streamableHttp"` explicitly
 ```json
 {
   "mcpServers": {
-    "smithguard-summary": {
+    "smithguard-summaries": {
       "type": "streamableHttp",
       "url": "https://api.smithguard.io/mcp/summaries"
     }
@@ -179,19 +179,21 @@ In Cline's `cline_mcp_settings.json`, set `"type": "streamableHttp"` explicitly
 }
 ```
 
-### Roo Code and Continue (unverified configuration options)
+### Continue (unverified configuration option)
 
 Add a remote Streamable HTTP MCP server entry pointing to
-`https://api.smithguard.io/mcp/summaries` using each client's documented
+`https://api.smithguard.io/mcp/summaries` using the client's documented
 Streamable HTTP transport type and URL key. No headers, cookies or API tokens
 are needed.
+
+Existing installations may call this connection `smithguard-summary`. Check its URL before adding or removing an entry. Reuse the existing name when its URL is exactly `https://api.smithguard.io/mcp/summaries`.
 
 ## 2. Install the skill folder
 
 You can either copy `skills/assess-public-artifact-summary/` directly from the
 `SmithLabsLLC/smithguard-core` repository, or download the versioned ZIP from
 the official `SmithLabsLLC/smithguard-core` GitHub release (tag
-`summary-skill-v0.3.0` once published), verify its SHA-256 against
+`summary-skill-v0.3.1`), verify its SHA-256 against
 `SHA256SUMS.txt` (a checksum confirms matching download bytes; it is not an
 independent publisher signature), and keep the complete
 `assess-public-artifact-summary/` folder together:
@@ -208,8 +210,8 @@ project and personal paths, and reload/restart the client if needed.
 
 ## 3. Quick verification check
 
-1. Confirm the installed skill version is `0.3.0` and `assess_public_artifact_summary`
-   is the only tool exposed by the `smithguard-summary` connection.
+1. Confirm the installed skill version is `0.3.1` and `assess_public_artifact_summary`
+   is the only tool exposed by the `smithguard-summaries` connection.
 2. Run one explicit public coordinate check (for example `npm` `event-stream`
    `3.3.6`, `pypi` `django` `2.2.17`, `go` `github.com/gin-gonic/gin` `1.9.1`,
    or `rust` `serde` `1.0.200`) and confirm the response states unsigned
@@ -229,7 +231,7 @@ harnesses, cloud workspaces or mobile apps.
 
 Pin a versioned release archive and compare its checksum before replacing the
 folder. To remove SmithGuard Agent Summaries, delete only the
-`assess-public-artifact-summary/` folder and remove the `smithguard-summary`
+`assess-public-artifact-summary/` folder and remove the `smithguard-summaries`
 MCP server entry using your client's normal settings.
 
 Service terms and privacy details:

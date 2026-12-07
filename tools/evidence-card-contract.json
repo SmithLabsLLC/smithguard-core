@@ -1,0 +1,53 @@
+{
+  "accepted_html_sha256": [
+    "c38a076d6555a907008690b9dbe21e09e614f739ea32590eaaa08fae48207e72",
+    "a9bf5f3aed4ea60c43a8ad6d681f0bd9b5f0b00771c3070bdd1e97368fdf09b0"
+  ],
+  "extension_id": "io.modelcontextprotocol/ui",
+  "extensions": {
+    "io.modelcontextprotocol/ui": {}
+  },
+  "mime_type": "text/html;profile=mcp-app",
+  "resource": {
+    "openai/widgetCSP": {
+      "connect_domains": [],
+      "frame_domains": [],
+      "redirect_domains": [
+        "https://github.com",
+        "https://osv.dev",
+        "https://nvd.nist.gov",
+        "https://www.cve.org",
+        "https://pkg.go.dev",
+        "https://vuln.go.dev",
+        "https://rustsec.org",
+        "https://smithguard.io"
+      ],
+      "resource_domains": []
+    },
+    "openai/widgetDescription": "Read-only SmithGuard public artifact evidence summary card with clickable canonical advisory citations, source freshness, explicit omissions, and unsigned non-authorizing guardrails.",
+    "openai/widgetPrefersBorder": true,
+    "ui": {
+      "csp": {
+        "baseUriDomains": [],
+        "connectDomains": [],
+        "frameDomains": [],
+        "resourceDomains": []
+      },
+      "prefersBorder": true
+    }
+  },
+  "tool": {
+    "openai/outputTemplate": "ui://smithguard/evidence-card.html",
+    "openai/toolInvocation/invoked": "Public software evidence ready",
+    "openai/toolInvocation/invoking": "Checking public software evidence...",
+    "securitySchemes": [
+      {
+        "type": "noauth"
+      }
+    ],
+    "ui": {
+      "resourceUri": "ui://smithguard/evidence-card.html"
+    }
+  },
+  "uri": "ui://smithguard/evidence-card.html"
+}

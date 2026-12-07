@@ -2,6 +2,7 @@
 
 import time
 from copy import deepcopy
+from dataclasses import replace
 from datetime import timedelta
 
 from sqlalchemy import case, func, select
@@ -129,6 +130,23 @@ def stage(session, source, candidates, *, now, baseline):
             continue
         if previous is not None and previous.first_seen_at < now - timedelta(days=ACTIVE_DAYS):
             continue
+        if source == "aws-bulletins" and candidate.needs_detail:
+            revision = candidate.facts.get("aws_feed_revision", 0)
+            if pending is not None and pending.processed_at is None:
+                queued = session.get(OfficialNoticeEvidence, pending.evidence_id)
+                if queued.document["document"]["facts"].get("aws_feed_revision", 0) > revision:
+                    continue
+            if previous is not None:
+                accepted = previous.document["document"]["facts"]
+                if accepted.get("aws_feed_revision", 0) > revision:
+                    candidate = replace(
+                        candidate,
+                        facts={
+                            **candidate.facts,
+                            "index_hash": accepted.get("index_hash", accepted["body_hash"]),
+                            "aws_feed_revision": accepted["aws_feed_revision"],
+                        },
+                    )
         doc = candidate.document()
         repair_dates = previous is not None and date_requalification(previous)
         if previous is not None and candidate.needs_detail:
@@ -479,7 +497,10 @@ def run_source(
                 "bytes": len(fetched.body),
                 "records": len(candidates),
             }
-            oldest = min((c.published for c in candidates if c.url in seen), default=baseline)
+            oldest = min(
+                ((c.coverage_published or c.published) for c in candidates if c.url in seen),
+                default=baseline,
+            )
             boundary = store.instant(state.get("observed_through"))
             if boundary is None:
                 state["coverage_start_at"] = timestamp(max(baseline, oldest))

@@ -1010,7 +1010,7 @@ def _fixed_versions(ecosystem: str, packages: Sequence[AdvisoryPackageRecord]) -
             ordered.append((version_key(ecosystem, value), value))
         except VersionOrderError:
             unordered.append(value)
-    ordered.sort(key=lambda item: item[0])
+    ordered.sort()
     return tuple([value for _key, value in ordered] + sorted(unordered))[:MAX_FIXED_VERSIONS]
 
 

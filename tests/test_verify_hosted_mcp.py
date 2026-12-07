@@ -34,7 +34,7 @@ def assessment_result(value):
     )
 
 
-@pytest.mark.parametrize("schema", ["2.1.0", "2.2.0", "2.3.0", "2.4.0"])
+@pytest.mark.parametrize("schema", ["2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.5.0"])
 def test_assessment_verifier_accepts_only_reviewed_versions(contract_examples, schema):
     value = deepcopy(
         next(
@@ -45,11 +45,11 @@ def test_assessment_verifier_accepts_only_reviewed_versions(contract_examples, s
     )
     value["schema_version"] = schema
     value.pop("cve_context", None)
-    if schema in {"2.2.0", "2.3.0", "2.4.0"}:
+    if schema in {"2.2.0", "2.3.0", "2.4.0", "2.5.0"}:
         value["cve_context"] = []
-    if schema in {"2.3.0", "2.4.0"}:
+    if schema in {"2.3.0", "2.4.0", "2.5.0"}:
         value["registry_project_context"] = None
-    if schema == "2.4.0":
+    if schema in {"2.4.0", "2.5.0"}:
         value.update(
             reason_codes=["identity_unverified", "results_incomplete"],
             identity_assurance="caller_asserted",
@@ -72,6 +72,12 @@ def test_assessment_verifier_accepts_only_reviewed_versions(contract_examples, s
                     source_context=None,
                     source_context_state="unavailable",
                 )
+    if schema == "2.5.0":
+        for source in value["source_freshness"]:
+            source["unresolved_record_count"] = None
+        for incident in value["incidents"]:
+            for report in incident["source_reports"]:
+                report["source_state_status"] = "current"
     args = {key: value["artifact"][key] for key in ("ecosystem", "name", "version")}
     assert (
         verifier.validate_result("assess_public_artifact", assessment_result(value), args) == value
@@ -203,7 +209,12 @@ def test_unknown_target_and_request_budget_refuse_without_network(tmp_path, monk
 
 def test_parity_never_ignores_signature_or_evidence_changes(monkeypatch):
     signer = SnapshotSigner.ephemeral()
-    body = {"artifact": {"version": "1.0.0"}}
+    body = {
+        "created_at": NOW.isoformat(),
+        "updated_at": NOW.isoformat(),
+        "result": "affected",
+        "artifact": {"version": "2.2.16"},
+    }
     body["signature"] = signer.signature_for(body)
     key = signer.public_key_document()
     verifier.verify_signature(body, key)
@@ -344,3 +355,65 @@ def test_bulletin_parity_checks_decoded_cursor_and_all_other_fields(monkeypatch)
             verifier.compare_documents("get_bulletin_changes", first, altered)
     with pytest.raises(verifier.Refusal, match="rest_parity_failed"):
         verifier.compare_documents("get_bulletin_changes", first, {**first, "watermark": 2})
+
+
+def test_live_parity_checks_regenerated_signed_answers(monkeypatch):
+    signer = SnapshotSigner.ephemeral()
+    key = signer.public_key_document()
+    monkeypatch.setattr(verifier, "utc_now", lambda: NOW)
+
+    def issued(at, *, feed_revision="same"):
+        document = {
+            "created_at": at,
+            "updated_at": at,
+            "feed_revision": feed_revision,
+            "result": "affected",
+        }
+        return {**document, "signature": signer.signature_for(document)}
+
+    first = issued(NOW.isoformat())
+    second_at = (NOW + verifier.timedelta(seconds=1)).isoformat()
+    assert verifier.compare_live_assessments(first, first, key) == "exact"
+    assert (
+        verifier.compare_live_assessments(first, issued(second_at), key)
+        == "separate_signed_issuances_same_evidence"
+    )
+    with pytest.raises(verifier.Refusal, match="evidence_changed"):
+        verifier.compare_live_assessments(
+            first, issued(second_at, feed_revision="coverage_refreshed"), key
+        )
+    changed = issued(second_at)
+    changed["result"] = "unknown"
+    with pytest.raises(InvalidSignature):
+        verifier.compare_live_assessments(first, changed, key)
+    with pytest.raises(verifier.Refusal, match="clock_out_of_bounds"):
+        verifier.compare_live_assessments(
+            first, issued((NOW + verifier.timedelta(seconds=32)).isoformat()), key
+        )
+
+
+def test_live_summary_parity_preserves_source_deadlines_and_warning_changes(monkeypatch):
+    monkeypatch.setattr(verifier, "utc_now", lambda: NOW)
+
+    def issued(now):
+        stamp = now.isoformat()
+        return {
+            "generated_at": stamp,
+            "valid_until": (now + verifier.timedelta(seconds=300)).isoformat(),
+            "assessment": {"created_at": stamp, "updated_at": stamp, "id": "same"},
+            "preliminary_warnings": [],
+        }
+
+    a, b = issued(NOW), issued(NOW + verifier.timedelta(seconds=1))
+    assert verifier.compare_live_summaries(a, a) == "exact_except_validated_generated_at"
+    assert verifier.compare_live_summaries(a, b) == "separate_summary_issuances_same_evidence"
+    b["valid_until"] = a["valid_until"]
+    assert verifier.compare_live_summaries(a, b) == "separate_summary_issuances_same_evidence"
+    b["valid_until"] = (NOW + verifier.timedelta(seconds=180)).isoformat()
+    with pytest.raises(verifier.Refusal, match="summary_evidence_changed"):
+        verifier.compare_live_summaries(a, b)
+    a["valid_until"] = b["valid_until"]
+    assert verifier.compare_live_summaries(a, b) == "separate_summary_issuances_same_evidence"
+    b["preliminary_warnings"] = ["new"]
+    with pytest.raises(verifier.Refusal, match="summary_evidence_changed"):
+        verifier.compare_live_summaries(a, b)

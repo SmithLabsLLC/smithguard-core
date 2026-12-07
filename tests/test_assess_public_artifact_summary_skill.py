@@ -27,11 +27,11 @@ def test_assess_public_artifact_summary_skill_files_and_contract_parity() -> Non
     product_doc = (ROOT / "docs" / "product" / "assessment-summary.md").read_text(encoding="utf-8")
 
     assert "name: assess-public-artifact-summary" in skill_md
-    assert 'version: "0.3.0"' in skill_md
+    assert 'version: "0.3.1"' in skill_md
     assert "Apache License" in license_txt
-    assert "Package version: 0.3.0 (Apache-2.0)." in install_md
-    assert "version is `0.3.0`" in install_md
-    assert "summary-skill-v0.3.0" in install_md
+    assert "Package version: 0.3.1 (Apache-2.0)." in install_md
+    assert "version is `0.3.1`" in install_md
+    assert "summary-skill-v0.3.1" in install_md
     assert (
         "| Antigravity (`agy`) | `.agents/skills/assess-public-artifact-summary/` | "
         "`~/.gemini/config/skills/assess-public-artifact-summary/` | "
@@ -39,8 +39,8 @@ def test_assess_public_artifact_summary_skill_files_and_contract_parity() -> Non
     )
     assert "https://antigravity.google/docs/skills" in install_md
     assert "https://agentskills.io/specification" in install_md
-    assert "Version 0.3.0" in readme_md
-    assert "Version 0.3.0" in product_doc
+    assert "Version 0.3.1" in readme_md
+    assert "Version 0.3.1" in product_doc
 
     openapi = json.loads(
         (ROOT / "src" / "smithguard" / "generated_artifacts" / "openapi-summary.json").read_text(

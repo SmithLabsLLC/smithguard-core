@@ -98,3 +98,7 @@ References in shared source and reference deployment assets to docs/operations,
 docs/plans, audit identifiers or omitted release tools refer to maintainer-only
 material. They are not contributor setup prerequisites. Public checks do not need
 those files; production controllers and operating records are excluded.
+
+## Contributor collection scope
+
+The checked-in source register is a dated snapshot for reproducible fixtures. Its GitHub Advisory Database and OpenSSF review dates have passed. A live collection correctly refuses after its review date. The Apache code license covers the contributor software. Consult the upstream publisher for rights covering a new use before enabling live collection. The contributor database currently ends at migration 0038. Later hosted evidence-retry accounting and Swift query indexes require separate schema and fixture changes. Develop and test here using the disposable contributor schema.

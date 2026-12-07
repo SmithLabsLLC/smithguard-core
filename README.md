@@ -35,7 +35,7 @@ The [summary interface](docs/product/assessment-summary.md) returns bounded repo
 17 supported ecosystems through REST (`POST /v1/artifacts/assessment-summary`), a
 compact standalone OpenAPI schema (`GET /v1/openapi-summary.json`), and a separate
 summary-only MCP profile (`https://api.smithguard.io/mcp/summaries`). An optional
-instruction-only skill (Version 0.3.0) is available in
+instruction-only skill (Version 0.3.1) is available in
 [skills/assess-public-artifact-summary](skills/assess-public-artifact-summary/SKILL.md).
 Reports carry explicit freshness, omissions, per-record attribution where required,
 and unsigned assurance (`client_signature_verified: false`). Source support and

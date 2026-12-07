@@ -4,7 +4,7 @@ description: Read a compact SmithGuard advisory summary for one user-selected ex
 license: Apache-2.0. See LICENSE.txt.
 metadata:
   author: Smith Labs, LLC
-  version: "0.3.0"
+  version: "0.3.1"
 ---
 
 # SmithGuard Agent Summary check

@@ -119,10 +119,10 @@ than stripping required credit.
 ## Skill package and verification
 
 - **Instruction-only skill:** `skills/assess-public-artifact-summary/`
-  (Version 0.3.0: `SKILL.md`, `LICENSE.txt`, and `references/install.md`), mirrored
+  (Version 0.3.1: `SKILL.md`, `LICENSE.txt`, and `references/install.md`), mirrored
   in `SmithLabsLLC/smithguard-core`.
 - **Protocol verifier:**
-  `python tools/verify_hosted_mcp.py --summary --output /absolute/new/local/operation`
+  `python tools/verify_hosted_mcp.py --summary --require-evidence-card --output /absolute/new/local/operation`
   checks the summary-only MCP catalog, closed schemas, CORS/identity/clock
   invariants, unsigned assurance, and REST/MCP parity.
 - **Historical note (November 7, 2026 UTC):** An earlier T3-only 88-case model

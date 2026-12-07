@@ -16,7 +16,9 @@ from importlib.metadata import version
 from pathlib import Path
 
 import httpx2
+import mcp_types as types
 from mcp.client import Client
+from mcp.client.extension import ClientExtension
 from mcp.client.streamable_http import streamable_http_client
 
 if __package__ in {None, ""}:
@@ -27,6 +29,7 @@ from smithguard.supplemental_store import origin_fresh_until
 from tools.verification import canonical, exclusive_json, timestamp, verify_signature
 
 ROOT = Path(__file__).resolve().parents[1]
+CARD = json.loads((ROOT / "tools/evidence-card-contract.json").read_text())
 API = "https://api.smithguard.io"
 TARGET = API + "/mcp"
 PATHS = {
@@ -57,7 +60,7 @@ CASES = (
 )
 MAX_RESPONSE = 2_200_000
 MAX_DOCUMENT = 1_048_576
-MAX_REQUESTS = 30
+MAX_REQUESTS = 36
 REQUEST_SECONDS = 20
 TOTAL_SECONDS = 180
 
@@ -272,6 +275,64 @@ def compare_documents(name, rest, mcp):
     return "exact" if rest == mcp else "request_timestamp_only"
 
 
+def _live_clock_pair(first, second):
+    observations = [timestamp(value) for value in (first, second)]
+    now = utc_now()
+    require(
+        all(
+            -30 <= (now - when).total_seconds() <= summary_contract.MAX_AGE_SECONDS
+            for when in observations
+        )
+        and abs((observations[0] - observations[1]).total_seconds()) <= 30,
+        "assessment_clock_out_of_bounds",
+    )
+
+
+def compare_live_assessments(rest, mcp, key):
+    """Keep the exact check for one issuance. Authenticate both before comparing reissues."""
+    for doc in (rest, mcp):
+        verify_signature(doc, key)
+    _live_clock_pair(rest["updated_at"], mcp["updated_at"])
+    if rest["updated_at"] == mcp["updated_at"]:
+        return compare_documents("assess_public_artifact", rest, mcp)
+    first, second = deepcopy(rest), deepcopy(mcp)
+    for doc in (first, second):
+        # The service creates separate point-in-time responses with both clocks equal.
+        require(doc["created_at"] == doc["updated_at"], "assessment_issuance_clock_invalid")
+        del doc["created_at"], doc["updated_at"], doc["signature"]["value"]
+    require(first == second, "signed_evidence_changed_between_observations")
+    return "separate_signed_issuances_same_evidence"
+
+
+def compare_live_summaries(rest, mcp):
+    """Called after each summary (including its expiry) has passed independent validation."""
+    first, second = deepcopy(rest), deepcopy(mcp)
+    generated = [timestamp(doc.pop("generated_at")) for doc in (first, second)]
+    require(
+        abs((generated[0] - generated[1]).total_seconds()) <= 30, "summary_request_clock_difference"
+    )
+    if first["assessment"]["updated_at"] == second["assessment"]["updated_at"]:
+        require(first == second, "summary_rest_parity_failed")
+        return "exact_except_validated_generated_at"
+    _live_clock_pair(first["assessment"]["updated_at"], second["assessment"]["updated_at"])
+    shared_expiry = first["valid_until"] == second["valid_until"]
+    for doc in (first, second):
+        assessment = doc["assessment"]
+        require(
+            assessment["created_at"] == assessment["updated_at"],
+            "assessment_issuance_clock_invalid",
+        )
+        # Normalize only the ordinary per-issuance lifetime. An earlier source or
+        # warning deadline is evidence and must match exactly on both interfaces.
+        if not shared_expiry and timestamp(doc["valid_until"]) == timestamp(
+            assessment["updated_at"]
+        ) + timedelta(seconds=summary_contract.MAX_AGE_SECONDS):
+            doc["valid_until"] = "issuance_lifetime"
+        del assessment["created_at"], assessment["updated_at"]
+    require(first == second, "summary_evidence_changed_between_observations")
+    return "separate_summary_issuances_same_evidence"
+
+
 def validate_result(name, result, args):
     require(result.is_error is False, "positive_tool_error")
     structured = result.structured_content
@@ -362,7 +423,11 @@ async def run_suite(client, report):
                 rest = response.json()
                 result = await session.call_tool(name, args)
                 data = validate_result(name, result, args)
-                parity = compare_documents(name, rest, data)
+                parity = (
+                    compare_live_assessments(rest, data, key)
+                    if name == "assess_public_artifact"
+                    else compare_documents(name, rest, data)
+                )
                 row = {
                     "name": case,
                     "tool": name,
@@ -374,8 +439,6 @@ async def run_suite(client, report):
                 if name == "get_verification_key":
                     key = data
                 if name == "assess_public_artifact":
-                    verify_signature(rest, key)
-                    verify_signature(data, key)
                     row.update(signature_verified=True, result=data["result"])
                 checks.append(row)
 
@@ -596,7 +659,68 @@ def validate_summary_result(result, args):
     return document
 
 
-async def run_summary_suite(client, report, *, require_attribution: bool = False):
+class _McpAppsClientExtension(ClientExtension):
+    """Advertise client support for the MCP Apps UI extension during summary verification."""
+
+    identifier = CARD["extension_id"]
+
+    def settings(self) -> dict[str, object]:
+        return {"mimeTypes": [CARD["mime_type"]]}
+
+
+def _json_eq(left: object, right: object) -> bool:
+    """Compare JSON structures preserving JSON types (e.g. False != 0, True != 1)."""
+    try:
+        return canonical(left) == canonical(right)
+    except (TypeError, ValueError):
+        return False
+
+
+def _validate_summary_tool(
+    tool: object, *, require_evidence_card: bool, tag: str, wire: bool = False
+) -> None:
+    require(
+        isinstance(tool, dict) and tool.get("name") == summary_contract.TOOL_NAME,
+        f"summary_tool_catalog_changed_{tag}",
+    )
+    require(
+        _json_eq(tool.get("inputSchema"), summary_contract.INPUT)
+        and _json_eq(
+            tool.get("outputSchema"),
+            {
+                "type": "object",
+                "oneOf": [summary_contract.SUMMARY, summary_contract.ERROR],
+            },
+        ),
+        f"summary_tool_schema_changed_{tag}",
+    )
+    annotations = tool.get("annotations")
+    require(
+        isinstance(annotations, dict)
+        and annotations.get("readOnlyHint") is True
+        and annotations.get("destructiveHint") is False
+        and annotations.get("idempotentHint") is True
+        and annotations.get("openWorldHint") is True
+        and isinstance(tool.get("_meta"), dict)
+        and _json_eq(tool["_meta"].get("securitySchemes"), [{"type": "noauth"}])
+        and (not wire or _json_eq(tool.get("securitySchemes"), [{"type": "noauth"}])),
+        f"summary_tool_authority_changed_{tag}",
+    )
+    if require_evidence_card:
+        require(
+            _json_eq(tool.get("_meta"), CARD["tool"]),
+            f"evidence_card_tool_meta_invalid_{tag}",
+        )
+    else:
+        require(
+            _json_eq(tool.get("_meta"), {"securitySchemes": [{"type": "noauth"}]}),
+            f"unexpected_evidence_card_tool_meta_{tag}",
+        )
+
+
+async def run_summary_suite(
+    client, report, *, require_attribution: bool = False, require_evidence_card: bool = False
+):
     """One fixed summary case; no full-assessment/coverage/key fallback."""
     require(client.target == API + summary_contract.MCP_PATH, "summary_profile_required")
     client.headers["Origin"] = "https://chatgpt.com"
@@ -607,16 +731,35 @@ async def run_summary_suite(client, report, *, require_attribution: bool = False
             cache=None,
             read_timeout_seconds=REQUEST_SECONDS,
             input_required_max_rounds=0,
+            extensions=[_McpAppsClientExtension()],
         ) as session:
             require(
                 session.protocol_version in {"2025-11-25", "2026-07-28"},
                 "protocol_version_changed",
             )
             capabilities = session.server_capabilities.model_dump(by_alias=True, exclude_none=True)
+            expected_tools_cap = {"listChanged": False}
+            expected_resources_cap = {"subscribe": False, "listChanged": False}
+            if require_evidence_card:
+                require(
+                    _json_eq(capabilities.get("resources"), expected_resources_cap),
+                    "evidence_card_resource_missing",
+                )
+                require(
+                    _json_eq(capabilities.get("extensions"), CARD["extensions"]),
+                    "evidence_card_extension_missing",
+                )
+                allowed_caps = {"tools", "resources", "extensions", "experimental"}
+            else:
+                require("resources" not in capabilities, "unexpected_evidence_card_resource")
+                require("extensions" not in capabilities, "unexpected_evidence_card_extension")
+                allowed_caps = {"tools", "experimental"}
             require(
-                "tools" in capabilities
-                and set(capabilities) <= {"tools", "experimental"}
-                and not capabilities.get("experimental"),
+                _json_eq(capabilities.get("tools"), expected_tools_cap)
+                and set(capabilities) <= allowed_caps
+                and (
+                    "experimental" not in capabilities or _json_eq(capabilities["experimental"], {})
+                ),
                 "server_capabilities_changed",
             )
             listed = await session.list_tools()
@@ -629,20 +772,288 @@ async def run_summary_suite(client, report, *, require_attribution: bool = False
             )
             tool = tools[0]
             require(
-                tool["inputSchema"] == summary_contract.INPUT
-                and tool["outputSchema"]
-                == {
-                    "type": "object",
-                    "oneOf": [summary_contract.SUMMARY, summary_contract.ERROR],
-                },
+                _json_eq(tool["inputSchema"], summary_contract.INPUT)
+                and _json_eq(
+                    tool["outputSchema"],
+                    {
+                        "type": "object",
+                        "oneOf": [summary_contract.SUMMARY, summary_contract.ERROR],
+                    },
+                ),
                 "summary_tool_schema_changed",
             )
             require(
                 tool.get("annotations", {}).get("readOnlyHint") is True
                 and tool.get("annotations", {}).get("destructiveHint") is False
-                and tool.get("_meta", {}).get("securitySchemes") == [{"type": "noauth"}],
+                and _json_eq(tool.get("_meta", {}).get("securitySchemes"), [{"type": "noauth"}]),
                 "summary_tool_authority_changed",
             )
+            if require_evidence_card:
+                require(
+                    _json_eq(tool.get("_meta"), CARD["tool"]),
+                    "evidence_card_tool_meta_changed",
+                )
+                listed_resources = await session.list_resources()
+                resources = [
+                    item.model_dump(by_alias=True, exclude_none=True)
+                    for item in listed_resources.resources
+                ]
+                require(
+                    len(resources) == 1
+                    and listed_resources.next_cursor is None
+                    and resources[0].get("uri") == CARD["uri"]
+                    and resources[0].get("mimeType") == CARD["mime_type"]
+                    and _json_eq(resources[0].get("_meta"), CARD["resource"]),
+                    "evidence_card_resource_list_invalid",
+                )
+                read_result = await session.read_resource(CARD["uri"])
+                contents = [
+                    item.model_dump(by_alias=True, exclude_none=True)
+                    for item in read_result.contents
+                ]
+                expected_html = contents[0].get("text") if len(contents) == 1 else None
+                require(
+                    len(contents) == 1
+                    and contents[0].get("uri") == CARD["uri"]
+                    and contents[0].get("mimeType") == CARD["mime_type"]
+                    and _json_eq(contents[0].get("_meta"), CARD["resource"])
+                    and isinstance(expected_html, str)
+                    and hashlib.sha256(expected_html.encode()).hexdigest()
+                    in CARD["accepted_html_sha256"],
+                    "evidence_card_resource_content_invalid",
+                )
+                report["checks"].append(
+                    {
+                        "name": "summary_evidence_card_resource",
+                        "status": "pass",
+                        "uri": CARD["uri"],
+                        "mime_type": CARD["mime_type"],
+                        "extensions": capabilities.get("extensions"),
+                        "html_bytes": len(expected_html.encode("utf-8")),
+                        "html_sha256": hashlib.sha256(expected_html.encode("utf-8")).hexdigest(),
+                    }
+                )
+            else:
+                require(
+                    _json_eq(tool.get("_meta"), {"securitySchemes": [{"type": "noauth"}]}),
+                    "unexpected_evidence_card_tool_meta",
+                )
+            # Explicitly verify capabilities, tool metadata, and direct resources/read on BOTH
+            # supported protocol versions (2025-11-25 and 2026-07-28) for default-off and preview!
+            expected_default_off_err = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32602, "message": "Invalid hosted MCP request"},
+            }
+            expected_card_html = expected_html if require_evidence_card else None
+            for proto_ver, tag in (("2025-11-25", "2025"), ("2026-07-28", "2026")):
+                base_hdrs = {
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": proto_ver,
+                }
+                modern_meta = {
+                    types.PROTOCOL_VERSION_META_KEY: proto_ver,
+                    types.CLIENT_CAPABILITIES_META_KEY: {
+                        "extensions": {CARD["extension_id"]: {"mimeTypes": [CARD["mime_type"]]}}
+                    },
+                    types.CLIENT_INFO_META_KEY: {"name": "smithguard-verifier", "version": "1"},
+                }
+                if proto_ver == "2026-07-28":
+                    disc_resp = await client.post(
+                        API + summary_contract.MCP_PATH,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 91,
+                            "method": "server/discover",
+                            "params": {"_meta": modern_meta},
+                        },
+                        headers={**base_hdrs, "MCP-Method": "server/discover"},
+                    )
+                    disc_body = disc_resp.json() if disc_resp.content else {}
+                    disc_res = disc_body.get("result") if isinstance(disc_body, dict) else None
+                    require(
+                        disc_resp.status_code == 200
+                        and isinstance(disc_body, dict)
+                        and disc_body.get("jsonrpc") == "2.0"
+                        and disc_body.get("id") == 91
+                        and "error" not in disc_body
+                        and isinstance(disc_res, dict)
+                        and isinstance(disc_res.get("supportedVersions"), list)
+                        and "2026-07-28" in disc_res["supportedVersions"]
+                        and isinstance(disc_res.get("capabilities"), dict)
+                        and isinstance(disc_res["capabilities"].get("tools"), dict),
+                        f"discover_{tag}",
+                    )
+                    ver_caps = disc_res["capabilities"]
+                else:
+                    init_resp = await client.post(
+                        API + summary_contract.MCP_PATH,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 91,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": proto_ver,
+                                "capabilities": {
+                                    "extensions": {
+                                        CARD["extension_id"]: {"mimeTypes": [CARD["mime_type"]]}
+                                    }
+                                },
+                                "clientInfo": {"name": "smithguard-verifier", "version": "1"},
+                            },
+                        },
+                        headers=dict(base_hdrs),
+                    )
+                    init_body = init_resp.json() if init_resp.content else {}
+                    init_res = init_body.get("result") if isinstance(init_body, dict) else None
+                    require(
+                        init_resp.status_code == 200
+                        and isinstance(init_body, dict)
+                        and init_body.get("jsonrpc") == "2.0"
+                        and init_body.get("id") == 91
+                        and "error" not in init_body
+                        and isinstance(init_res, dict)
+                        and init_res.get("protocolVersion") == proto_ver
+                        and isinstance(init_res.get("capabilities"), dict)
+                        and isinstance(init_res["capabilities"].get("tools"), dict),
+                        f"init_{tag}",
+                    )
+                    ver_caps = init_res["capabilities"]
+                ver_allowed_caps = (
+                    {"tools", "resources", "extensions", "experimental"}
+                    if require_evidence_card
+                    else {"tools", "experimental"}
+                )
+                experimental_ok = (
+                    "experimental" not in ver_caps
+                    if proto_ver == "2026-07-28"
+                    else ("experimental" not in ver_caps or _json_eq(ver_caps["experimental"], {}))
+                )
+                require(
+                    _json_eq(ver_caps.get("tools"), expected_tools_cap)
+                    and set(ver_caps) <= ver_allowed_caps
+                    and experimental_ok,
+                    f"server_capabilities_changed_{tag}",
+                )
+                if require_evidence_card:
+                    require(
+                        _json_eq(ver_caps.get("resources"), expected_resources_cap)
+                        and _json_eq(ver_caps.get("extensions"), CARD["extensions"]),
+                        f"evidence_card_capabilities_invalid_{tag}",
+                    )
+                else:
+                    require(
+                        "resources" not in ver_caps and "extensions" not in ver_caps,
+                        f"unexpected_evidence_card_capabilities_{tag}",
+                    )
+                if proto_ver == "2026-07-28":
+                    report["checks"].append(
+                        {
+                            "name": "summary_modern_discovery",
+                            "status": "pass",
+                            "protocol_version": proto_ver,
+                            "supported_versions": disc_res["supportedVersions"],
+                            "capabilities": ver_caps,
+                        }
+                    )
+
+                tl_params: dict[str, object] = (
+                    {"_meta": modern_meta} if proto_ver == "2026-07-28" else {}
+                )
+                tl_headers = dict(base_hdrs)
+                if proto_ver == "2026-07-28":
+                    tl_headers["MCP-Method"] = "tools/list"
+                tl_resp = await client.post(
+                    API + summary_contract.MCP_PATH,
+                    json={"jsonrpc": "2.0", "id": 92, "method": "tools/list", "params": tl_params},
+                    headers=tl_headers,
+                )
+                tl_body = tl_resp.json() if tl_resp.content else {}
+                tl_res = tl_body.get("result") if isinstance(tl_body, dict) else None
+                ver_tools = tl_res.get("tools") if isinstance(tl_res, dict) else None
+                require(
+                    tl_resp.status_code == 200
+                    and isinstance(tl_body, dict)
+                    and tl_body.get("jsonrpc") == "2.0"
+                    and tl_body.get("id") == 92
+                    and "error" not in tl_body
+                    and isinstance(tl_res, dict)
+                    and tl_res.get("nextCursor") is None
+                    and isinstance(ver_tools, list)
+                    and len(ver_tools) == 1,
+                    f"tools_list_{tag}",
+                )
+                _validate_summary_tool(
+                    ver_tools[0],
+                    require_evidence_card=require_evidence_card,
+                    tag=tag,
+                    wire=True,
+                )
+
+                probe_params: dict[str, object] = {"uri": CARD["uri"]}
+                probe_headers = dict(base_hdrs)
+                if proto_ver == "2026-07-28":
+                    probe_params["_meta"] = modern_meta
+                    probe_headers["MCP-Method"] = "resources/read"
+                    probe_headers["MCP-Name"] = CARD["uri"]
+                probe = await client.post(
+                    API + summary_contract.MCP_PATH,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 93,
+                        "method": "resources/read",
+                        "params": probe_params,
+                    },
+                    headers=probe_headers,
+                )
+                probe_body = probe.json() if probe.content else {}
+                if require_evidence_card:
+                    probe_res = probe_body.get("result") if isinstance(probe_body, dict) else None
+                    p_contents = probe_res.get("contents") if isinstance(probe_res, dict) else None
+                    require(
+                        probe.status_code == 200
+                        and isinstance(probe_body, dict)
+                        and probe_body.get("jsonrpc") == "2.0"
+                        and probe_body.get("id") == 93
+                        and "error" not in probe_body
+                        and isinstance(p_contents, list)
+                        and len(p_contents) == 1
+                        and p_contents[0].get("uri") == CARD["uri"]
+                        and p_contents[0].get("mimeType") == CARD["mime_type"]
+                        and _json_eq(p_contents[0].get("_meta"), CARD["resource"])
+                        and p_contents[0].get("text") == expected_card_html,
+                        f"evidence_card_resource_content_invalid_{tag}",
+                    )
+                else:
+                    require(
+                        probe.status_code == 400 and _json_eq(probe_body, expected_default_off_err),
+                        f"unexpected_evidence_card_resource_served_{tag}",
+                    )
+                    for idx_cat, cat_method in enumerate(
+                        ("resources/list", "resources/templates/list"), start=94
+                    ):
+                        cat_params: dict[str, object] = (
+                            {"_meta": modern_meta} if proto_ver == "2026-07-28" else {}
+                        )
+                        cat_headers = dict(base_hdrs)
+                        if proto_ver == "2026-07-28":
+                            cat_headers["MCP-Method"] = cat_method
+                        cat_resp = await client.post(
+                            API + summary_contract.MCP_PATH,
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": idx_cat,
+                                "method": cat_method,
+                                "params": cat_params,
+                            },
+                            headers=cat_headers,
+                        )
+                        cat_body = cat_resp.json() if cat_resp.content else {}
+                        require(
+                            cat_resp.status_code == 400
+                            and _json_eq(cat_body, expected_default_off_err),
+                            f"unexpected_evidence_card_resource_catalog_{tag}",
+                        )
             report["checks"].append({"name": "summary_only_catalog", "status": "pass", "count": 1})
             for preflight_path, req_method, req_headers in (
                 (
@@ -753,18 +1164,7 @@ async def run_summary_suite(client, report, *, require_attribution: bool = False
                 rest = validate_summary_document(response.json(), coordinate)
                 result = await session.call_tool(summary_contract.TOOL_NAME, coordinate)
                 document = validate_summary_result(result, coordinate)
-                first, second = deepcopy(rest), deepcopy(document)
-                require(
-                    abs(
-                        (
-                            timestamp(first.pop("generated_at"))
-                            - timestamp(second.pop("generated_at"))
-                        ).total_seconds()
-                    )
-                    <= 30,
-                    "summary_request_clock_difference",
-                )
-                require(first == second, "summary_rest_parity_failed")
+                parity = compare_live_summaries(rest, document)
                 attributed_sources = sorted(
                     {
                         row["source_id"]
@@ -791,7 +1191,7 @@ async def run_summary_suite(client, report, *, require_attribution: bool = False
                         "ecosystem": coordinate["ecosystem"],
                         "summary_schema_version": document["summary_schema_version"],
                         "attributed_sources": attributed_sources,
-                        "parity": "exact_except_validated_generated_at",
+                        "parity": parity,
                         "summary_sha256": hashlib.sha256(canonical(document)).hexdigest(),
                         "check_state": document["check_state"],
                         "result": document["result"],
@@ -828,7 +1228,14 @@ def main():
         action="store_true",
         help="Verify only the bounded unsigned summary REST/MCP profile",
     )
+    parser.add_argument(
+        "--require-evidence-card",
+        action="store_true",
+        help="Require the summary MCP profile to expose the Evidence Card UI resource",
+    )
     args = parser.parse_args()
+    if args.require_evidence_card and not args.summary:
+        parser.error("--require-evidence-card requires --summary")
     output = args.output
     require(
         output.is_absolute() and output.resolve().is_relative_to((ROOT / "local").resolve()),
@@ -875,7 +1282,12 @@ def main():
         ) as client:
             try:
                 await (
-                    run_summary_suite(client, report, require_attribution=True)
+                    run_summary_suite(
+                        client,
+                        report,
+                        require_attribution=True,
+                        require_evidence_card=args.require_evidence_card,
+                    )
                     if args.summary
                     else run_suite(client, report)
                 )

@@ -40,6 +40,7 @@ class SourceCandidate:
     modified: datetime | None
     facts: dict
     needs_detail: bool = False
+    coverage_published: datetime | None = field(default=None, compare=False)
 
     @property
     def record_key(self):
@@ -310,6 +311,68 @@ def mozilla_detail(candidate, body, *, now):
     return SourceCandidate(candidate.source, candidate.url, published, None, facts)
 
 
+def bounded_aliases(aliases, *, record_id):
+    """Bound extracted identifiers without inventing an alias from a URL slug.
+
+    A publisher identity gets a reserved slot only when extraction already included
+    it. Small documents keep their exact sorted/unique representation. The count
+    describes this input alone; detail qualification must compute its own count.
+    """
+    values = sorted(set(aliases))
+    if len(values) <= 100:
+        return values, 0
+    retained = [record_id] if record_id in values else []
+    retained += [value for value in values if value != record_id][: 100 - len(retained)]
+    return sorted(retained), len(values) - len(retained)
+
+
+def _merge_aws_revisions(aws_groups, *, now):
+    merged = []
+    for url, by_rev in aws_groups.items():
+        record_id = url.rstrip("/").rsplit("/", 1)[-1]
+        ordered_revs = sorted(by_rev.items())
+        latest_rev, latest_item = ordered_revs[-1]
+        published, modified, title, context, raw_date, rev_aliases = latest_item
+        # Retain the oldest validated RSS entry timestamp for coverage-gap
+        # checks when a base entry and newer correction coexist in one feed.
+        coverage_published = min(item[0] for _, item in ordered_revs)
+        # Preserve future-date refusal/hold even if an earlier revision was future-dated.
+        future_pubs = [item[0] for _, item in ordered_revs if item[0] > now]
+        if future_pubs:
+            published = max(future_pubs)
+        future_mods = [item[1] for _, item in ordered_revs if item[1] is not None and item[1] > now]
+        if future_mods:
+            modified = max(future_mods)
+        aliases, alias_omissions = bounded_aliases(list(rev_aliases), record_id=record_id)
+        # Commit only to the latest validated revision so aging out an older RSS
+        # item does not churn index_hash or emit a spurious source_updated event.
+        commitment = (
+            [title, context, raw_date]
+            if latest_rev == 0
+            else [latest_rev, title, context, raw_date]
+        )
+        digest = sha256_id(canonical_json_bytes(commitment))
+        facts = basic_facts(
+            record_id=record_id, aliases=aliases, body_hash=digest, precision="exact"
+        )
+        if latest_rev > 0:
+            facts["aws_feed_revision"] = latest_rev
+        if alias_omissions:
+            facts["alias_omissions"] = alias_omissions
+        merged.append(
+            SourceCandidate(
+                "aws-bulletins",
+                url,
+                published,
+                modified,
+                facts,
+                True,
+                coverage_published=coverage_published,
+            )
+        )
+    return merged
+
+
 def unique(rows):
     identities = {}
     for row in rows:
@@ -339,6 +402,7 @@ def feed(source, body, *, now):
     entries = root.findall(ATOM + "entry") if atom else root.findall("./channel/item")
     if not 1 <= len(entries) <= 10_000:
         raise BulletinError("bulletin_feed_shape")
+    aws_groups = {}
     rows = []
     for entry in entries:
 
@@ -365,14 +429,29 @@ def feed(source, body, *, now):
             if url.split("?", 1)[0] != canonical:
                 raise BulletinError("bulletin_feed_identity")
             url = canonical
-        if source == "aws-bulletins" and re.fullmatch(
-            r"https://aws\.amazon\.com/security/security-bulletins/rss/[0-9]{4}-[0-9]{1,6}-aws/",
-            url,
-        ):
-            # Feed-relative links insert /rss/; the official index and canonical
-            # detail metadata bind this exact same-publisher path normalization.
-            url = url.replace("/security/security-bulletins/rss/", "/security/security-bulletins/")
-        spec.record_url(url)
+        aws_rev = 0
+        aws_correction_base = None
+        if source == "aws-bulletins":
+            if re.fullmatch(
+                r"https://aws\.amazon\.com/security/security-bulletins/rss/[0-9]{4}-[0-9]{1,6}-aws/",
+                url,
+            ):
+                # Feed-relative links insert /rss/; the official index and canonical
+                # detail metadata bind this exact same-publisher path normalization.
+                url = url.replace(
+                    "/security/security-bulletins/rss/", "/security/security-bulletins/"
+                )
+            else:
+                corr = re.fullmatch(
+                    r"https://aws\.amazon\.com/security/security-bulletins/rss/"
+                    r"([0-9]{4}-[0-9]{1,6})-([1-9][0-9]{0,2})-aws/",
+                    url,
+                )
+                if corr is not None:
+                    aws_correction_base = corr.group(1)
+                    aws_rev = int(corr.group(2))
+        if aws_correction_base is None:
+            spec.record_url(url)
         raw_date = one("published" if atom else "pubDate")
         precision = "exact"
         if source == "cisco-advisories":
@@ -397,6 +476,23 @@ def feed(source, body, *, now):
         title = one("title")
         raw_context = one("content" if atom else "description", required=False) or ""
         context = html_text(raw_context)
+        if aws_correction_base is not None:
+            # AWS RSS correction entries append -N to the /rss/ slug while the
+            # real canonical detail page stays at /security/security-bulletins/<base>-aws/.
+            # Fold only when the item text uniquely binds that exact Bulletin ID.
+            bound_ids = {
+                match.upper()
+                for match in re.findall(
+                    r"(?<![A-Za-z0-9-])Bulletin ID:\s*([0-9]{4}-[0-9]{1,6}-AWS)(?![A-Za-z0-9-])",
+                    context,
+                    re.I,
+                )
+            }
+            if bound_ids == {f"{aws_correction_base}-AWS"}:
+                url = (
+                    f"https://aws.amazon.com/security/security-bulletins/{aws_correction_base}-aws/"
+                )
+            spec.record_url(url)
         if source == "gitlab-releases" and not re.search(
             r"\b(security|vulnerabilit\w*)\b", context, re.I
         ):
@@ -413,6 +509,14 @@ def feed(source, body, *, now):
             r"(?:USN-[0-9]+-[0-9]+|ZDI-[0-9]{2}-[0-9]+|FG-IR-[0-9]{2}-[0-9]+)", record_id
         ):
             aliases.append(record_id)
+        if source == "aws-bulletins":
+            rev_entry = (published, modified, title, context, raw_date, tuple(aliases))
+            by_rev = aws_groups.setdefault(url, {})
+            prev_rev = by_rev.get(aws_rev)
+            if prev_rev is not None and prev_rev != rev_entry:
+                raise BulletinError("bulletin_duplicate_source_identity")
+            by_rev[aws_rev] = rev_entry
+            continue
         if len(aliases) > 100:
             raise BulletinError("bulletin_alias_budget")
         # Keep only a content commitment, not headlines/body or personal fields.
@@ -430,6 +534,8 @@ def feed(source, body, *, now):
         elif source == "gitlab-releases":
             facts["subjects"] = ["GitLab"]
         rows.append(SourceCandidate(source, url, published, modified, facts, True))
+    if aws_groups:
+        rows.extend(_merge_aws_revisions(aws_groups, now=now))
     return unique(rows)
 
 
@@ -517,6 +623,13 @@ def cisco_dates(root, region, *, now):
     return tuple(dates)
 
 
+def _index_metadata(candidate):
+    metadata = {"index_hash": candidate.facts.get("index_hash", candidate.facts["body_hash"])}
+    if "aws_feed_revision" in candidate.facts:
+        metadata["aws_feed_revision"] = candidate.facts["aws_feed_revision"]
+    return metadata
+
+
 def publisher_detail(candidate, body, *, now):
     """Recheck a retained publisher URL independently of finite feed membership."""
     if candidate.source == "mozilla-mfsa":
@@ -570,7 +683,7 @@ def publisher_detail(candidate, body, *, now):
         facts["aliases"].append(candidate.facts["record_id"])
     if source == "zdi-published":
         facts["aliases"] += sorted(set(re.findall(r"\bZDI-CAN-[0-9]{1,12}\b", region.text())))
-    facts["index_hash"] = candidate.facts.get("index_hash", candidate.facts["body_hash"])
+    facts.update(_index_metadata(candidate))
     published, modified = candidate.published, candidate.modified
     if source == "cisco-advisories":
         published, modified = cisco_dates(root, region, now=now)

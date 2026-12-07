@@ -1089,7 +1089,7 @@ def test_universal_summary_skill_package_covers_all_ecosystems_and_major_harness
     install_md = (root / "references/install.md").read_text(encoding="utf-8")
     license_txt = (root / "LICENSE.txt").read_text(encoding="utf-8")
     assert "name: assess-public-artifact-summary" in skill_md
-    assert 'version: "0.3.0"' in skill_md
+    assert 'version: "0.3.1"' in skill_md
     assert "https://api.smithguard.io/mcp/summaries" in skill_md
     assert "Apache License" in license_txt
     for ecosystem in CANONICAL_ECOSYSTEMS:
