@@ -32,18 +32,18 @@ def test_assess_public_artifact_skill_files_and_schema_250_parity() -> None:
     operating_guide_md = (ROOT / "docs" / "operating-guide.md").read_text(encoding="utf-8")
 
     assert "name: assess-public-artifact" in skill_md
-    assert 'version: "0.4.0"' in skill_md
+    assert 'version: "0.4.1"' in skill_md
     assert "Apache License" in license_txt
-    assert "Package version: 0.4.0." in install_md
-    assert "its version is 0.4.0" in install_md
+    assert "Package version: 0.4.1." in install_md
+    assert "its version is 0.4.1" in install_md
     assert (
         "| Antigravity (`agy`) | `.agents/skills/assess-public-artifact/` | "
         "`~/.gemini/config/skills/assess-public-artifact/` | `/assess-public-artifact` |"
         in install_md
     )
     assert "https://antigravity.google/docs/skills" in install_md
-    assert "Version 0.4.0" in readme_md
-    assert "# SmithGuard agent skill 0.4.0" in agent_skill_md
+    assert "Version 0.4.1" in readme_md
+    assert "# SmithGuard agent skill 0.4.1" in agent_skill_md
 
     openapi = json.loads(
         (
@@ -97,6 +97,8 @@ def test_assess_public_artifact_skill_files_and_schema_250_parity() -> None:
         assert "candidate returns `not_affected`" in normalized
         assert "source_lanes[].unresolved_record_count" in normalized
         assert "empty candidate `incidents` list" in normalized
+        assert "Go Vulnerability Database" in normalized
+        assert "RustSec Advisory Database" in normalized
 
     assert "smithguard-client 0.1.3" in operating_guide_md
     assert "clients 0.1.1 through 0.1.3" in operating_guide_md

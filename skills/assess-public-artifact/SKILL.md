@@ -4,7 +4,7 @@ description: Use SmithGuard to check an explicitly selected public package at an
 license: Apache-2.0. See LICENSE.txt.
 metadata:
   author: Smith Labs, LLC
-  version: "0.4.0"
+  version: "0.4.1"
 ---
 
 # SmithGuard public artifact checks
@@ -64,12 +64,17 @@ unless installation is requested. Installing the skill alone does not connect MC
    `incidents[].source_reports[].source_state_status: "current"`, the candidate
    assessment to return `not_affected`, and both compared assessments to include
    a nonempty `source_freshness[]` list with fresh/complete entries and
-   `unresolved_record_count: 0` (alongside coverage, registry, and completeness
-   checks); an empty candidate `incidents` list can qualify only when the
-   candidate returns `not_affected` and passes all of those other checks, whereas
-   `historical_unresolved`, missing or null provenance (including omitted fields
-   on older answers), or non-zero/null unresolved counts cannot qualify current
-   fix advice. Service-wide `get_coverage`
+   `unresolved_record_count: 0` on non-snapshot sources (alongside coverage,
+   registry, and completeness checks); Go Vulnerability Database and RustSec
+   Advisory Database snapshot origin lanes report `unresolved_record_count: null`
+   by design, so `null` alone on those two snapshot lanes does not disqualify
+   current fix advice when the snapshot is fresh/complete and `source_state_status`
+   is `"current"` without unresolved state. An empty candidate `incidents` list
+   can qualify only when the candidate returns `not_affected` and passes all of
+   those other checks, whereas `historical_unresolved`, missing or null provenance
+   (including omitted fields on older answers), non-zero unresolved counts, or
+   null unresolved counts on non-snapshot sources cannot qualify current fix
+   advice. Service-wide `get_coverage`
    `source_lanes[].unresolved_record_count` is separate context and optional in
    the wire schema. `not_affected` is limited to
    evaluated evidence; `unknown` is never safe. A suggested fix is not permission

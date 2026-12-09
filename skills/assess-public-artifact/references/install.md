@@ -1,6 +1,6 @@
 # Install and maintain the SmithGuard skill
 
-Package version: 0.4.0. Instructions checked November 30, 2026.
+Package version: 0.4.1. Instructions checked December 9, 2026.
 
 There are two separate pieces: this skill folder teaches the workflow; a hosted
 MCP connection supplies live tools. No SmithGuard account or API key is required
@@ -81,7 +81,7 @@ remote Streamable HTTP connection with the same exact URL.
 
 ## Verify before relying on it
 
-1. Confirm the installed skill is visible, its version is 0.4.0, and all four
+1. Confirm the installed skill is visible, its version is 0.4.1, and all four
    reference files open from the installed folder. Confirm the actual loaded copy
    when multiple installations exist.
 2. Confirm the connection is active and the assessment/coverage tools are present.

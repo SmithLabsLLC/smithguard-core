@@ -1,9 +1,17 @@
-# SmithGuard agent skill 0.4.0
+# SmithGuard agent skill 0.4.1
 
 The six-file instruction-only skill remains separate from the optional
 [Linux/Python client](../clients/python/README.md) and the compact
-[summary skill](../skills/assess-public-artifact-summary/SKILL.md). Version 0.4.0
-updates `skills/assess-public-artifact/` to describe live assessment schema
+[summary skill](../skills/assess-public-artifact-summary/SKILL.md). Version 0.4.1
+updates `skills/assess-public-artifact/` to align schema `2.5.0` Go Vulnerability
+Database and RustSec Advisory Database snapshot origin lanes with Agent Summaries
+(their `unresolved_record_count` is `null` by design, so `null` alone on those
+two snapshot lanes does not disqualify current fix advice when the snapshot is
+fresh/complete and `source_state_status` is `"current"` without unresolved state;
+non-snapshot sources still strictly require `unresolved_record_count: 0`), while
+keeping the schema `2.5.0` `incidents[].source_reports[].source_state_status`
+(`current` versus `historical_unresolved`) rules. Version 0.4.0
+updated `skills/assess-public-artifact/` to describe live assessment schema
 `2.5.0` — specifically `incidents[].source_reports[].source_state_status`
 (`current` versus `historical_unresolved`) on the original affected assessment
 and `source_freshness[].unresolved_record_count` across both compared exact

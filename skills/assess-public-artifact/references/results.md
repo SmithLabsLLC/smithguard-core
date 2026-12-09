@@ -72,15 +72,22 @@ unknown, not zero). Current fix advice checks both the original (`affected`) and
 `incidents[].source_reports[].source_state_status: "current"` on the original
 affected assessment, a candidate `result` of `not_affected`, and a nonempty
 `source_freshness[]` list with fresh/complete entries and
-`unresolved_record_count: 0` (alongside coverage, registry, and completeness
-checks) on both compared `2.5.0` answers. Because the service omits incidents
-that do not apply to the candidate version, an empty candidate `incidents` list
-can be expected and still qualifies only when the candidate returns
-`not_affected` and passes all freshness and evidence checks (for example, an
-empty `incidents` list with a `possibly_affected` result from a preliminary
-warning does not qualify); `historical_unresolved`, missing/null provenance, or
-non-zero/null unresolved counts cannot supply current patch advice (while
-retaining their factual findings). Service-wide `get_coverage` separately exposes optional
+`unresolved_record_count: 0` on non-snapshot sources (alongside coverage,
+registry, and completeness checks) on both compared `2.5.0` answers. Go
+Vulnerability Database (`gbsec:source:go-vulnerability-database`) and RustSec
+Advisory Database (`gbsec:source:rustsec-advisory-database`) snapshot origin
+lanes report `unresolved_record_count: null` by design, so `null` alone on
+those two snapshot lanes does not disqualify current fix advice when the
+snapshot is fresh/complete and `source_state_status` is `"current"` without
+unresolved state. Because the service omits incidents that do not apply to the
+candidate version, an empty candidate `incidents` list can be expected and still
+qualifies only when the candidate returns `not_affected` and passes all
+freshness and evidence checks (for example, an empty `incidents` list with a
+`possibly_affected` result from a preliminary warning does not qualify);
+`historical_unresolved`, missing/null provenance, non-zero unresolved counts, or
+null unresolved counts on non-snapshot sources cannot supply current patch
+advice (while retaining their factual findings). Service-wide `get_coverage`
+separately exposes optional
 `source_lanes[].unresolved_record_count` context rather than exact-assessment
 patch qualification. Older supported answers (such as `2.4.0`) may omit these
 source-state fields and retain their original signed semantics, but absent
