@@ -7465,6 +7465,11 @@
                 "schema": {
                   "$ref": "#/components/schemas/PublicArtifactAssessment"
                 }
+              },
+              "application/vnd.smithguard.assessment.v3+json": {
+                "schema": {
+                  "type": "object"
+                }
               }
             },
             "description": "Successful response from the explicitly activated read-only service."
@@ -7488,6 +7493,16 @@
               }
             },
             "description": "The requested public resource is unavailable."
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The requested opt-in assessment profile is not available on this server."
           },
           "409": {
             "content": {
@@ -7602,6 +7617,11 @@
                 "schema": {
                   "$ref": "#/components/schemas/PublicArtifactAssessment"
                 }
+              },
+              "application/vnd.smithguard.assessment.v3+json": {
+                "schema": {
+                  "type": "object"
+                }
               }
             },
             "description": "Successful response from the explicitly activated read-only service."
@@ -7625,6 +7645,16 @@
               }
             },
             "description": "The requested public resource is unavailable."
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The requested opt-in assessment profile is not available on this server."
           },
           "409": {
             "content": {
@@ -8515,6 +8545,130 @@
         },
         "summary": "Source-attributed Emerging / Unverified leads",
         "x-smithguard-availability": "public_beta",
+        "x-smithguard-read-only": true
+      }
+    },
+    "/v1/keyset.json": {
+      "get": {
+        "operationId": "get_v3_keyset",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Current offline-root-signed v3 dual-signature keyset."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The v3 keyset is not configured on this server."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The public request limit was exceeded."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The service is not ready."
+          }
+        },
+        "summary": "Get V3 Keyset",
+        "x-smithguard-availability": "public_beta",
+        "x-smithguard-public-service-allowed": true,
+        "x-smithguard-read-only": true
+      }
+    },
+    "/v1/keysets/{version}.json": {
+      "get": {
+        "operationId": "get_v3_keyset_version",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "maximum": 999999999,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Immutable historical v3 dual-signature keyset by monotonic version."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The keyset version is invalid."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The requested v3 keyset version is unavailable."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The public request limit was exceeded."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The service is not ready."
+          }
+        },
+        "summary": "Get V3 Keyset Version",
+        "x-smithguard-availability": "public_beta",
+        "x-smithguard-public-service-allowed": true,
         "x-smithguard-read-only": true
       }
     },

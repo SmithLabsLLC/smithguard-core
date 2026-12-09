@@ -67,6 +67,12 @@ from smithguard.identifiers import canonical_json_bytes
 from smithguard.operational_health import public_readiness
 from smithguard.service import NotFound, ServiceError, SmithGuardService
 from smithguard.snapshot_archive import SnapshotArchive
+from smithguard.verification_v3 import (
+    PROFILE_MEDIA_TYPE,
+    V3AssessmentSigner,
+    V3KeysetExpiredError,
+    accepts_v3_profile,
+)
 
 # Canonical public API host and the previous production host it replaced.
 PUBLIC_API_HOSTS = ("api.smithguard.io", "guard.smithlabs.ai")
@@ -89,6 +95,8 @@ PUBLIC_BETA_ACTIVE_ROUTE_ALLOWLIST = frozenset(
         ("GET", "/v1/coverage.json"),
         ("GET", "/v1/emerging-leads.json"),
         ("GET", "/v1/public-key.json"),
+        ("GET", "/v1/keyset.json"),
+        ("GET", "/v1/keysets/{version}.json"),
         ("GET", "/v1/bulletins.json"),
         ("GET", "/v1/bulletins/{identity}.json"),
         ("GET", "/v1/bulletin-events.json"),
@@ -463,6 +471,7 @@ class _PublicAssessmentRuntime:
         session_factory: Callable[[], Session],
         response_headers: dict[str, str],
         pressure_path: FilePath | None = None,
+        v3_signer: V3AssessmentSigner | None = None,
     ) -> None:
         self.service = service
         self.anonymous_quota = anonymous_quota
@@ -503,6 +512,7 @@ class _PublicAssessmentRuntime:
         self.coverage_ready = asyncio.Event()
         self.usage = UsageCounts()
         self.pressure_path = pressure_path
+        self.v3_signer = v3_signer
 
     async def drain_releases(self) -> None:
         loop = asyncio.get_running_loop()
@@ -1011,6 +1021,68 @@ class _PublicAssessmentRuntime:
             validate_summary_identity(result, parsed_request["artifact"])
         return self.service.project_public_artifact_response(result, parsed_request)
 
+    def _build_assessment_response(
+        self,
+        output: dict[str, Any],
+        *,
+        v3: bool,
+        expiry: datetime | None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[Response, datetime | None]:
+        headers = {
+            **self.response_headers,
+            "Cache-Control": "no-store",
+            **(extra_headers or {}),
+        }
+        if not v3:
+            return JSONResponse(output, headers=headers), expiry
+        if self.v3_signer is None:
+            raise RuntimeError("v3 signer unavailable after content negotiation pre-check")
+        raw, v3_expiry = self.v3_signer.sign_assessment(
+            output, now=self.local_clock(), expiry=expiry
+        )
+        effective_expiry = min(expiry, v3_expiry) if expiry is not None else v3_expiry
+        return (
+            Response(
+                content=raw,
+                media_type=PROFILE_MEDIA_TYPE,
+                headers={**headers, "Vary": "Accept"},
+            ),
+            effective_expiry,
+        )
+
+    def _check_v3_negotiation(
+        self, request: Request, *, summary: bool
+    ) -> tuple[bool, Response | None]:
+        v3_requested = (not summary) and accepts_v3_profile(request.headers.get("accept"))
+        if not v3_requested:
+            return False, None
+        if self.v3_signer is None:
+            return True, _error_response(
+                status_code=406,
+                code="v3_signing_unavailable",
+                message="The v3 dual-signed assessment profile is not enabled on this server.",
+                retryable=False,
+                headers={
+                    **self.response_headers,
+                    "Vary": "Accept",
+                    "Cache-Control": "no-store",
+                },
+            )
+        if not self.v3_signer.is_valid_at(self.local_clock()):
+            return True, _error_response(
+                status_code=503,
+                code="v3_keyset_expired",
+                message="The v3 signing keyset is not currently valid.",
+                retryable=True,
+                headers={
+                    **self.response_headers,
+                    "Vary": "Accept",
+                    "Cache-Control": "no-store",
+                },
+            )
+        return True, None
+
     def summary_for_owned_result(
         self,
         result: dict,
@@ -1044,6 +1116,7 @@ class _PublicAssessmentRuntime:
         parsed_request: dict[str, Any],
         *,
         summary: bool,
+        v3: bool = False,
         check_active: Callable[[], None],
         disconnect_task: list[asyncio.Task[None]],
         observe_disconnect: Callable[[], Coroutine[Any, Any, None]],
@@ -1062,14 +1135,21 @@ class _PublicAssessmentRuntime:
             if projected["assessment_freshness"] == "fresh":
                 valid_until = datetime.fromisoformat(projected["valid_until"])
                 expiry = min(expiry, valid_until) if expiry is not None else valid_until
-        response = JSONResponse(
-            projected,
-            headers={
-                **self.response_headers,
-                "Cache-Control": "no-store",
-                "X-SmithGuard-Cache": "hit",
-            },
-        )
+            response = JSONResponse(
+                projected,
+                headers={
+                    **self.response_headers,
+                    "Cache-Control": "no-store",
+                    "X-SmithGuard-Cache": "hit",
+                },
+            )
+        else:
+            response, expiry = self._build_assessment_response(
+                projected,
+                v3=v3,
+                expiry=expiry,
+                extra_headers={"X-SmithGuard-Cache": "hit"},
+            )
         check_active()
         if expiry is not None and self.local_clock() >= expiry:
             return None
@@ -1094,6 +1174,7 @@ class _PublicAssessmentRuntime:
         assess: Callable[[], tuple[dict[str, Any], str | None]],
         parsed_request: dict[str, Any],
         summary: bool,
+        v3: bool = False,
         deadline: float,
         check_active: Callable[[], None],
         disconnect_task: list[asyncio.Task[None]],
@@ -1115,13 +1196,17 @@ class _PublicAssessmentRuntime:
                     if summary
                     else result
                 )
-            response = JSONResponse(
-                output, headers={**self.response_headers, "Cache-Control": "no-store"}
+            response, effective_expiry = self._build_assessment_response(
+                output,
+                v3=v3 and not summary,
+                expiry=expiry,
             )
             cache_payload = canonical_json_bytes(result)
             cache_exp = _response_expiry(result)
             check_active()
             expiry = _final_response_expiry(result, output, summary=summary)
+            if effective_expiry is not None:
+                expiry = min(expiry, effective_expiry) if expiry is not None else effective_expiry
             if expiry is not None and self.local_clock() >= expiry:
                 continue
             if not disconnect_task[0].done():
@@ -1132,6 +1217,8 @@ class _PublicAssessmentRuntime:
                 raise TimeoutError
             check_active()
             expiry = _final_response_expiry(result, output, summary=summary)
+            if effective_expiry is not None:
+                expiry = min(expiry, effective_expiry) if expiry is not None else effective_expiry
             commit_now = self.local_clock()
             if expiry is None or commit_now < expiry:
                 return (
@@ -1224,6 +1311,10 @@ class _PublicAssessmentRuntime:
                 self.service.get_source_coverage(session)
                 return assessment_watermark(session)
 
+        v3_requested, v3_rejection = self._check_v3_negotiation(request, summary=summary)
+        if v3_rejection is not None:
+            return v3_rejection
+
         body = await self._read_or_reuse_body(
             request, query=query, deadline=deadline, body_box=body_box
         )
@@ -1266,6 +1357,7 @@ class _PublicAssessmentRuntime:
                         cached,
                         parsed_request,
                         summary=summary,
+                        v3=v3_requested,
                         check_active=check_active,
                         disconnect_task=disconnect_task,
                         observe_disconnect=observe_disconnect,
@@ -1377,6 +1469,7 @@ class _PublicAssessmentRuntime:
                 assess=assess,
                 parsed_request=parsed_request,
                 summary=summary,
+                v3=v3_requested,
                 deadline=deadline,
                 check_active=check_active,
                 disconnect_task=disconnect_task,
@@ -1402,6 +1495,14 @@ class _PublicAssessmentRuntime:
             if answer_ready is not None:
                 answer_ready.set()
             return response
+        except V3KeysetExpiredError:
+            return _error_response(
+                status_code=503,
+                code="v3_keyset_expired",
+                message="The v3 signing keyset is not currently valid.",
+                retryable=True,
+                headers={**self.response_headers, "Vary": "Accept", "Cache-Control": "no-store"},
+            )
         except SummaryRejected as error:
             return _error_response(
                 status_code=503,
@@ -1488,6 +1589,7 @@ def _register_public_routes(
     revoked_public_key_ids: frozenset[str],
     service: SmithGuardService,
     response_headers: dict[str, str],
+    v3_signer: V3AssessmentSigner | None = None,
 ) -> None:
     run_bounded = runtime.run_bounded
     register_bulletin_routes(
@@ -1509,6 +1611,7 @@ def _register_public_routes(
                     "assess_artifact": "/v1/artifacts/assess",
                     "assess_artifact_summary": summary_contract.REST_PATH,
                     "public_key": "/v1/public-key.json",
+                    "keyset": "/v1/keyset.json",
                     "coverage": "/v1/coverage.json",
                     "emerging_leads": "/v1/emerging-leads.json",
                     "bulletins": "/v1/bulletins.json",
@@ -1624,6 +1727,46 @@ def _register_public_routes(
             headers={
                 **response_headers,
                 "Cache-Control": "public, max-age=3600",
+            },
+        )
+
+    @local.get("/v1/keyset.json")
+    async def v3_keyset() -> Response:
+        if v3_signer is None:
+            return _service_error(
+                NotFound("v3 keyset is not available"),
+                headers=response_headers,
+            )
+        return Response(
+            content=v3_signer.current_keyset_bytes,
+            media_type="application/json",
+            headers={
+                **response_headers,
+                "Cache-Control": "public, max-age=300",
+            },
+        )
+
+    @local.get("/v1/keysets/{version}.json")
+    async def v3_keyset_version(
+        version: int = Path(ge=1, le=999_999_999),
+    ) -> Response:
+        if v3_signer is None:
+            return _service_error(
+                NotFound("v3 keyset is not available"),
+                headers=response_headers,
+            )
+        raw = v3_signer.keyset_bytes(version)
+        if raw is None:
+            return _service_error(
+                NotFound("v3 keyset version is not available"),
+                headers=response_headers,
+            )
+        return Response(
+            content=raw,
+            media_type="application/json",
+            headers={
+                **response_headers,
+                "Cache-Control": "public, max-age=3600, immutable",
             },
         )
 
@@ -1771,6 +1914,7 @@ def create_public_beta_app(
     anonymous_quota_secret: bytes,
     trusted_proxy_header: bool = False,
     pressure_path: FilePath | None = None,
+    v3_signer: V3AssessmentSigner | None = None,
 ) -> FastAPI:
     """Create the explicit read-only production beta surface."""
     publication_enabled()
@@ -1796,6 +1940,7 @@ def create_public_beta_app(
         session_factory=session_factory,
         response_headers=response_headers,
         pressure_path=pressure_path,
+        v3_signer=v3_signer,
     )
 
     @asynccontextmanager
@@ -1882,6 +2027,7 @@ def create_public_beta_app(
         revoked_public_key_ids=revoked_public_key_ids,
         service=service,
         response_headers=response_headers,
+        v3_signer=v3_signer,
     )
 
     _register_public_errors(local, response_headers)

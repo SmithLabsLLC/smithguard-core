@@ -1,7 +1,7 @@
 {
   "artifacts": {
     "src/smithguard/generated_artifacts/deploy-approval.schema.json": "sha256:3b6ea0336520aa381ac854818e2ec48cd6e4a74c043e52ee3ae534eec084cbf6",
-    "src/smithguard/generated_artifacts/openapi-public-beta.json": "sha256:52fb739fd824a7ffcda4d229913d9c1aab2fcf8682eaa43a8beeaf2a6173952d",
+    "src/smithguard/generated_artifacts/openapi-public-beta.json": "sha256:c1d906e1da6f85f1eb3098facdab6264f47aa93d3154bb843a89dfc70a350927",
     "src/smithguard/generated_artifacts/openapi-summary.json": "sha256:72d1bdac41e3a20301564f4556fa46b2e624fb0855af71dac756b66f64229760",
     "src/smithguard/generated_artifacts/schemas/AffectedRange.schema.json": "sha256:a3103867ef21ce006f1bc8d893bbfe5df5b17a0b9016eb80632d26d673a4e8fa",
     "src/smithguard/generated_artifacts/schemas/ApprovalRecord.schema.json": "sha256:018adda1fba9146c37640e616f3317d1199d10d7b9fef0855fcd2db77ccf8faa",

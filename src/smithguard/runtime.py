@@ -54,6 +54,7 @@ from smithguard.source_governance import (
 )
 from smithguard.source_rights import RightsRegistry, SourceRightsError
 from smithguard.spend import ExternalDispatchDisabled, load_spend_policy_path
+from smithguard.verification_v3 import V3AssessmentSigner
 from smithguard.warning_lane_outputs import purge_expired_outputs
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
@@ -99,6 +100,8 @@ class RuntimeConfig:
     unix_socket: Path | None = None
     github_token_path: Path | None = None
     api_pressure_path: Path | None = None
+    v3_signing_key_path: Path | None = None
+    v3_keyset_dir: Path | None = None
 
 
 def _required_environment(name: str) -> str:
@@ -255,6 +258,8 @@ def load_runtime_config(
             required=False,
         ),
         api_pressure_path=_path_environment("SMITHGUARD_API_PRESSURE_PATH", required=False),
+        v3_signing_key_path=_path_environment("SMITHGUARD_V3_SIGNING_KEY_FILE", required=False),
+        v3_keyset_dir=_path_environment("SMITHGUARD_V3_KEYSET_DIR", required=False),
     )
 
 
@@ -358,6 +363,23 @@ def api_main() -> int:
                 maximum=32,
             )
         )
+        v3_signer: V3AssessmentSigner | None = None
+        if (config.v3_signing_key_path is None) != (config.v3_keyset_dir is None):
+            raise RuntimeConfigurationError(
+                "SMITHGUARD_V3_SIGNING_KEY_FILE and SMITHGUARD_V3_KEYSET_DIR must both be set"
+            )
+        if config.v3_signing_key_path is not None and config.v3_keyset_dir is not None:
+            v3_key_bytes = _secure_file(
+                config.v3_signing_key_path,
+                label="v3 online signing key",
+                maximum=4096,
+            )
+            try:
+                v3_signer = V3AssessmentSigner.from_files(v3_key_bytes, config.v3_keyset_dir)
+            except ValueError as error:
+                raise RuntimeConfigurationError(
+                    f"v3 dual signing configuration is invalid: {error}"
+                ) from error
         quota_secret = _quota_secret(config.quota_secret_path)
         registry = RightsRegistry.from_path(config.rights_register_path)
         governance_policy = SourceGovernancePolicy.from_path(
@@ -376,6 +398,7 @@ def api_main() -> int:
             anonymous_quota_secret=quota_secret,
             trusted_proxy_header=True,
             pressure_path=config.api_pressure_path,
+            v3_signer=v3_signer,
         )
         uvicorn.run(
             application,

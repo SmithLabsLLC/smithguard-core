@@ -359,6 +359,17 @@ def _build_public_beta_openapi(
                 },
             }
         if operation["operation"] == "assess_public_artifact":
+            entry["responses"]["200"]["content"][
+                "application/vnd.smithguard.assessment.v3+json"
+            ] = {"schema": {"type": "object"}}
+            entry["responses"]["406"] = {
+                "description": (
+                    "The requested opt-in assessment profile is not available on this server."
+                ),
+                "content": {
+                    "application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}
+                },
+            }
             entry["responses"]["409"] = {
                 "description": "An identical anonymous assessment is already in progress.",
                 "content": {
@@ -419,6 +430,14 @@ def _build_public_beta_openapi(
             "get_archived_public_key",
             "Retained verification key for a signed historical snapshot.",
         ),
+        "/v1/keyset.json": (
+            "get_v3_keyset",
+            "Current offline-root-signed v3 dual-signature keyset.",
+        ),
+        "/v1/keysets/{version}.json": (
+            "get_v3_keyset_version",
+            "Immutable historical v3 dual-signature keyset by monotonic version.",
+        ),
         "/openapi.json": ("get_public_openapi", "This generated public contract."),
     }
     for path, (operation_id, description) in public_documents.items():
@@ -454,6 +473,38 @@ def _build_public_beta_openapi(
                 },
             },
         }
+        if path == "/v1/keyset.json":
+            operation["responses"]["404"] = {
+                "description": "The v3 keyset is not configured on this server.",
+                "content": {
+                    "application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}
+                },
+            }
+        if "{version}" in path:
+            operation["parameters"] = [
+                {
+                    "in": "path",
+                    "name": "version",
+                    "required": True,
+                    "schema": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 999999999,
+                    },
+                }
+            ]
+            for status, status_description in (
+                ("400", "The keyset version is invalid."),
+                ("404", "The requested v3 keyset version is unavailable."),
+            ):
+                operation["responses"][status] = {
+                    "description": status_description,
+                    "content": {
+                        "application/json": {
+                            "schema": {"$ref": "#/components/schemas/ErrorResponse"}
+                        }
+                    },
+                }
         if "{public_key_id}" in path:
             operation["parameters"] = [
                 {
