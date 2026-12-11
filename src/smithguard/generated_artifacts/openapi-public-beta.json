@@ -7214,6 +7214,491 @@
         "maxItems": 100,
         "type": "array",
         "uniqueItems": true
+      },
+      "V3Assessment": {
+        "additionalProperties": false,
+        "properties": {
+          "signatures": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "algorithm": {
+                    "const": "Ed25519"
+                  },
+                  "key_id": {
+                    "pattern": "^[a-f0-9]{64}$",
+                    "type": "string"
+                  },
+                  "value": {
+                    "contentEncoding": "base64",
+                    "maxLength": 88,
+                    "minLength": 88,
+                    "pattern": "^[A-Za-z0-9+/]+==$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "algorithm",
+                  "key_id",
+                  "value"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "algorithm": {
+                    "const": "ML-DSA-65"
+                  },
+                  "key_id": {
+                    "pattern": "^[a-f0-9]{64}$",
+                    "type": "string"
+                  },
+                  "value": {
+                    "contentEncoding": "base64",
+                    "maxLength": 4412,
+                    "minLength": 4412,
+                    "pattern": "^[A-Za-z0-9+/]+$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "algorithm",
+                  "key_id",
+                  "value"
+                ],
+                "type": "object"
+              }
+            ],
+            "type": "array"
+          },
+          "signed": {
+            "additionalProperties": false,
+            "properties": {
+              "algorithms": {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "const": "Ed25519"
+                  },
+                  {
+                    "const": "ML-DSA-65"
+                  }
+                ],
+                "type": "array"
+              },
+              "artifact": {
+                "$ref": "#/components/schemas/PublicArtifactInput"
+              },
+              "domain": {
+                "const": "smithguard/assessment/v3"
+              },
+              "expires": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "issued": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "key_ids": {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "pattern": "^[a-f0-9]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "pattern": "^[a-f0-9]{64}$",
+                    "type": "string"
+                  }
+                ],
+                "type": "array"
+              },
+              "keyset_digest": {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              "keyset_version": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "payload": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/PublicArtifactAssessment"
+                  },
+                  {
+                    "not": {
+                      "required": [
+                        "signature"
+                      ]
+                    },
+                    "properties": {
+                      "schema_version": {
+                        "const": "2.5.0"
+                      }
+                    },
+                    "required": [
+                      "schema_version"
+                    ]
+                  }
+                ]
+              },
+              "schema_version": {
+                "const": "3.0.0"
+              }
+            },
+            "required": [
+              "domain",
+              "schema_version",
+              "artifact",
+              "payload",
+              "issued",
+              "expires",
+              "keyset_version",
+              "keyset_digest",
+              "algorithms",
+              "key_ids"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "signed",
+          "signatures"
+        ],
+        "type": "object"
+      },
+      "V3Keyset": {
+        "additionalProperties": false,
+        "properties": {
+          "rotation": {
+            "oneOf": [
+              {
+                "const": []
+              },
+              {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "algorithm": {
+                        "const": "Ed25519"
+                      },
+                      "key_id": {
+                        "pattern": "^[a-f0-9]{64}$",
+                        "type": "string"
+                      },
+                      "value": {
+                        "contentEncoding": "base64",
+                        "maxLength": 88,
+                        "minLength": 88,
+                        "pattern": "^[A-Za-z0-9+/]+==$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "algorithm",
+                      "key_id",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "algorithm": {
+                        "const": "ML-DSA-65"
+                      },
+                      "key_id": {
+                        "pattern": "^[a-f0-9]{64}$",
+                        "type": "string"
+                      },
+                      "value": {
+                        "contentEncoding": "base64",
+                        "maxLength": 4412,
+                        "minLength": 4412,
+                        "pattern": "^[A-Za-z0-9+/]+$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "algorithm",
+                      "key_id",
+                      "value"
+                    ],
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              }
+            ]
+          },
+          "signatures": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "algorithm": {
+                    "const": "Ed25519"
+                  },
+                  "key_id": {
+                    "pattern": "^[a-f0-9]{64}$",
+                    "type": "string"
+                  },
+                  "value": {
+                    "contentEncoding": "base64",
+                    "maxLength": 88,
+                    "minLength": 88,
+                    "pattern": "^[A-Za-z0-9+/]+==$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "algorithm",
+                  "key_id",
+                  "value"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "algorithm": {
+                    "const": "ML-DSA-65"
+                  },
+                  "key_id": {
+                    "pattern": "^[a-f0-9]{64}$",
+                    "type": "string"
+                  },
+                  "value": {
+                    "contentEncoding": "base64",
+                    "maxLength": 4412,
+                    "minLength": 4412,
+                    "pattern": "^[A-Za-z0-9+/]+$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "algorithm",
+                  "key_id",
+                  "value"
+                ],
+                "type": "object"
+              }
+            ],
+            "type": "array"
+          },
+          "signed": {
+            "additionalProperties": false,
+            "else": {
+              "properties": {
+                "previous": {
+                  "pattern": "^[a-f0-9]{64}$",
+                  "type": "string"
+                }
+              }
+            },
+            "if": {
+              "properties": {
+                "version": {
+                  "const": 1
+                }
+              }
+            },
+            "properties": {
+              "deployment": {
+                "format": "uri",
+                "type": "string"
+              },
+              "domain": {
+                "const": "smithguard/keyset/v3"
+              },
+              "expires": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "issued": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "online": {
+                "additionalProperties": false,
+                "properties": {
+                  "expires": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "issued": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "keys": {
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "prefixItems": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "algorithm": {
+                            "const": "Ed25519"
+                          },
+                          "public_key": {
+                            "contentEncoding": "base64",
+                            "maxLength": 44,
+                            "minLength": 44,
+                            "pattern": "^[A-Za-z0-9+/]+=$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "algorithm",
+                          "public_key"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "algorithm": {
+                            "const": "ML-DSA-65"
+                          },
+                          "public_key": {
+                            "contentEncoding": "base64",
+                            "maxLength": 2604,
+                            "minLength": 2604,
+                            "pattern": "^[A-Za-z0-9+/]+=$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "algorithm",
+                          "public_key"
+                        ],
+                        "type": "object"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  "role": {
+                    "const": "assessment"
+                  }
+                },
+                "required": [
+                  "role",
+                  "keys",
+                  "issued",
+                  "expires"
+                ],
+                "type": "object"
+              },
+              "previous": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "pattern": "^[a-f0-9]{64}$",
+                    "type": "string"
+                  }
+                ]
+              },
+              "revoked": {
+                "items": {
+                  "pattern": "^[a-f0-9]{64}$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "roots": {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "algorithm": {
+                        "const": "Ed25519"
+                      },
+                      "public_key": {
+                        "contentEncoding": "base64",
+                        "maxLength": 44,
+                        "minLength": 44,
+                        "pattern": "^[A-Za-z0-9+/]+=$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "algorithm",
+                      "public_key"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "algorithm": {
+                        "const": "ML-DSA-65"
+                      },
+                      "public_key": {
+                        "contentEncoding": "base64",
+                        "maxLength": 2604,
+                        "minLength": 2604,
+                        "pattern": "^[A-Za-z0-9+/]+=$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "algorithm",
+                      "public_key"
+                    ],
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "version": {
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "domain",
+              "deployment",
+              "version",
+              "previous",
+              "issued",
+              "expires",
+              "roots",
+              "online",
+              "revoked"
+            ],
+            "then": {
+              "properties": {
+                "previous": {
+                  "type": "null"
+                }
+              }
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "signed",
+          "signatures",
+          "rotation"
+        ],
+        "type": "object"
       }
     }
   },
@@ -7468,7 +7953,7 @@
               },
               "application/vnd.smithguard.assessment.v3+json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/V3Assessment"
                 }
               }
             },
@@ -7620,7 +8105,7 @@
               },
               "application/vnd.smithguard.assessment.v3+json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/V3Assessment"
                 }
               }
             },
@@ -8556,7 +9041,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/V3Keyset"
                 }
               }
             },
@@ -8619,7 +9104,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/V3Keyset"
                 }
               }
             },
