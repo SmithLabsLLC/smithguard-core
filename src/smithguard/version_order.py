@@ -21,14 +21,15 @@ from smithguard.range_evaluation import RangeEvaluationError, SemVer
 
 MAX_VERSION_LENGTH = 200
 COMPARATOR = re.compile(r"^\s*(<=|>=|==|!=|<|>|=)?\s*([^\s<>=!,]+)\s*$")
-# Numeric bounds use the ecosystem comparator, including at version zero.
+# Only an explicit wildcard means every version. Numeric zero bounds use the native
+# comparison rules; source-specific sentinel spellings belong in their adapter.
+ALL_VERSIONS = frozenset({"*"})
 SEMVER_ECOSYSTEMS = frozenset(
     {"go", "rust", "github-actions", "swift", "erlang", "vscode", "open-vsx", "pub"}
 )
 ORDERED_ECOSYSTEMS = SEMVER_ECOSYSTEMS | {"npm", "pypi", "maven", "rubygems", "nuget", "composer"}
-# Audit SG22-11 (ported from private main 842e137): short registry operands can name either
-# the padded version or the whole series. Action major tags are distinct refs and retain
-# their existing padded reading.
+# Short registry operands can name either the padded version or the whole series.
+# Action major tags are distinct refs and retain their existing padded reading.
 SHORT_OPERAND_ECOSYSTEMS = SEMVER_ECOSYSTEMS - {"github-actions"}
 _SHORT_OPERAND = re.compile(r"^v?[0-9]+(?:\.[0-9]+)?(?:[-+].*)?$")
 _SHORT_SERIES = re.compile(r"^v?(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?$")
@@ -333,14 +334,12 @@ def exact_version_matches(
     outside the implemented ordering of an ordered ecosystem, only identical strings
     are decided (True); different ones are undecided, never "not this version".
     Ecosystems without a version order (git, containers) compare byte for byte.
-
-    ``series`` (default) applies the short-operand reading to an advisory version such as
-    ``1.2``, which can name the version or the whole series. A stored artifact identity is
-    one version, so the retained-artifact lookup passes ``series=False`` and keeps padded
-    equality there (GPT review round 3).
     """
     if ecosystem not in ORDERED_ECOSYSTEMS:
         return version == expected
+    # ``series`` (default) applies the short-operand reading to an advisory version such as
+    # ``1.2``; a stored artifact identity is one version, so the retained-artifact lookup
+    # passes ``series=False`` and keeps padded equality (GPT review round 3).
     if series and ecosystem in SHORT_OPERAND_ECOSYSTEMS and _SHORT_OPERAND.fullmatch(expected):
         series = _short_series(expected)
         if series is None or not is_exact_version(ecosystem, version):
@@ -354,18 +353,6 @@ def exact_version_matches(
     if ecosystem == "pypi" and target.local is None:
         return bool(Version(candidate.public) == target)
     return bool(candidate == target)
-
-
-def _compare(left: Any, operator: str, right: Any) -> bool:
-    return {
-        "=": left == right,
-        "==": left == right,
-        "!=": left != right,
-        ">": left > right,
-        ">=": left >= right,
-        "<": left < right,
-        "<=": left <= right,
-    }[operator]
 
 
 def _short_series(operand: str) -> tuple[_Release, _Release] | None:
@@ -395,14 +382,26 @@ def _short_compare(candidate: Any, operator: str, low: _Release, high: _Release)
     return True if candidate >= high else False if candidate <= low else None
 
 
+def _compare(left: Any, operator: str, right: Any) -> bool:
+    return {
+        "=": left == right,
+        "==": left == right,
+        "!=": left != right,
+        ">": left > right,
+        ">=": left >= right,
+        "<": left < right,
+        "<=": left <= right,
+    }[operator]
+
+
 def comparator_list_matches(ecosystem: str, version: str, expression: object) -> bool | None:
     """Evaluate a comma-separated comparator list; None when it cannot be decided."""
     if not isinstance(expression, str) or not expression.strip() or len(expression) > 1000:
         return None
-    if expression.strip() == "*":
-        return True
     try:
         candidate = version_key(ecosystem, version)
+        if expression.replace(" ", "") in ALL_VERSIONS:
+            return True
         results: list[bool | None] = []
         for part in expression.split(","):
             match = COMPARATOR.fullmatch(part)

@@ -308,3 +308,10 @@ def test_short_exact_advisory_versions(ecosystem, version, operand, expected):
 def test_native_short_zero_keeps_ambiguous_series_comparisons_unknown(ecosystem, operand):
     for operator in ("=", "==", "!=", ">", "<="):
         assert comparator_list_matches(ecosystem, "0.0.1", f"{operator} {operand}") is None
+
+
+@pytest.mark.parametrize("ecosystem", ["npm", "go", "rust", "pypi"])
+def test_wildcard_requires_an_evaluable_candidate(ecosystem):
+    assert comparator_list_matches(ecosystem, "1.2.3", "*") is True
+    assert comparator_list_matches(ecosystem, "not-a-version", "*") is None
+    assert comparator_list_matches(ecosystem, "latest", " * ") is None
