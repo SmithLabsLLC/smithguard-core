@@ -277,7 +277,10 @@ def verify_assessment(
     """Verify a v3 dual-signed assessment against the durable anti-rollback trust store."""
     with locked_history(database, pin, client) as paths:
         _require(bool(paths), "no trusted state")
-        ks = client.strict_json(paths[-1].read_bytes())["signed"]
+        _require(
+            all(p.name == f"{i:09d}.keyset" for i, p in enumerate(paths, 1)), "missing history"
+        )
+        ks = _chain(pin, [p.read_bytes() for p in paths], now, client)
         payload, _ = _verify_envelope_against_keyset(
             ks, pin, raw, coordinate=coordinate, now=now, media_type=media_type, client=client
         )
@@ -301,11 +304,41 @@ def verify_assessment_stateless(
     chain; it therefore reports that limitation explicitly and withholds rollback-protected
     current-decision authorization.
     """
-    _require(bool(keyset_chain) and len(keyset_chain) <= MAX_KEYSET_HISTORY, "keyset chain limit")
-    previous: dict[str, Any] | None = None
-    for raw_keyset in keyset_chain:
-        packet = client.strict_json(raw_keyset)
-        keyset = _validate_keyset_shape(packet, pin, now=now)
+    previous = _chain(pin, keyset_chain, now, client)
+    payload, body = _verify_envelope_against_keyset(
+        previous, pin, raw, coordinate=coordinate, now=now, media_type=media_type, client=client
+    )
+    return StatelessVerificationResult(
+        payload=payload,
+        signatures_valid=True,
+        keyset_version=body["keyset_version"],
+        keyset_digest=body["keyset_digest"],
+        rollback_protection="not_verified_stateless",
+        current_decision_authorized=False,
+    )
+
+
+def public_pin() -> dict[str, Any]:
+    """Use the independently distributed public bootstrap, never response-supplied roots."""
+    raw = files("smithguard_client.schemas").joinpath("bootstrap-v1.json").read_bytes()
+    _require(
+        hashlib.sha256(raw).hexdigest()
+        == "16a8e7746ca4e1f5e2740cc5cef162c4bc797b319d572426f9f9fc605ed4dd45",
+        "pin file digest",
+    )
+    return _client.strict_json(raw)
+
+
+def _chain(pin, raws, now, client):
+    _require(0 < len(raws) <= MAX_KEYSET_HISTORY, "keyset chain limit")
+    previous = None
+    for i, raw in enumerate(raws):
+        _require(0 < len(raw) <= 65536, "keyset size")
+        packet = client.strict_json(raw)
+        # Historical links authenticate continuity only. The last link must be live.
+        issued = datetime.fromisoformat(packet["signed"]["issued"])
+        historical = i + 1 < len(raws)
+        keyset = _validate_keyset_shape(packet, pin, now=issued if historical else now)
         if previous is None:
             _require(
                 (keyset["version"], digest(keyset), keyset["roots"], keyset["previous"])
@@ -314,6 +347,7 @@ def verify_assessment_stateless(
             )
             roots = pin["roots"]
         else:
+            check_time_window(previous["issued"], previous["expires"], issued)
             _require(
                 keyset["version"] == previous["version"] + 1
                 and keyset["previous"] == digest(previous),
@@ -326,15 +360,19 @@ def verify_assessment_stateless(
         else:
             _require(packet["rotation"] == [], "unexpected rotation")
         previous = keyset
-    assert previous is not None
-    payload, body = _verify_envelope_against_keyset(
-        previous, pin, raw, coordinate=coordinate, now=now, media_type=media_type, client=client
-    )
-    return StatelessVerificationResult(
-        payload=payload,
-        signatures_valid=True,
-        keyset_version=body["keyset_version"],
-        keyset_digest=body["keyset_digest"],
-        rollback_protection="not_verified_stateless",
-        current_decision_authorized=False,
-    )
+    return previous
+
+
+def accept_chain(database: Path, pin: dict[str, Any], chain: list[bytes], *, now: datetime):
+    """Install a complete checked chain while preserving every previously accepted version."""
+    current = _chain(pin, chain, now, _client)
+    with locked_history(database, pin) as paths:
+        _require(len(chain) >= len(paths), "rollback")
+        for n, path in enumerate(paths, 1):
+            _require(
+                path.name == f"{n:09d}.keyset" and path.read_bytes() == chain[n - 1],
+                "conflicting history",
+            )
+        for n, raw in enumerate(chain[len(paths) :], len(paths) + 1):
+            commit_version(database, n, raw)
+    return current

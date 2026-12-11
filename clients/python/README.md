@@ -10,7 +10,7 @@ can use a different Python version because its code is never run.
 ## Install the released client
 
 Download the wheel, source archive and `SHA256SUMS.txt` from the
-[client 0.1.3 release](https://github.com/SmithLabsLLC/smithguard-core/releases/tag/client-v0.1.3).
+[client 0.1.4 release](https://github.com/SmithLabsLLC/smithguard-core/releases/tag/client-v0.1.4).
 Keep all three in a new directory you control and compare the checksums before
 extracting or installing. Checksums detect changed bytes; they are not an
 independent publisher signature. The wheel contains the client; the source archive
@@ -20,10 +20,10 @@ With Linux, Python 3.14.7 and uv 0.13.4 available, use a dedicated tool environm
 
 ```sh
 sha256sum --check SHA256SUMS.txt
-tar -xzf smithguard_client-0.1.3.tar.gz
-uv sync --locked --no-dev --no-install-project --project smithguard_client-0.1.3
-uv pip install --python smithguard_client-0.1.3/.venv/bin/python --no-deps smithguard_client-0.1.3-py3-none-any.whl
-smithguard_client-0.1.3/.venv/bin/smithguard-client --help
+tar -xzf smithguard_client-0.1.4.tar.gz
+uv sync --locked --no-dev --no-install-project --project smithguard_client-0.1.4
+uv pip install --python smithguard_client-0.1.4/.venv/bin/python --no-deps smithguard_client-0.1.4-py3-none-any.whl
+smithguard_client-0.1.4/.venv/bin/smithguard-client --help
 ```
 
 Run the later examples with that full executable path, or activate only that
@@ -264,3 +264,42 @@ A near-expiry cached answer may arrive outside the five-minute freshness bound.
 It stays unchecked and the run exits 2. The client does not silently relax that
 bound or repeat the assessment; authorize a fresh run when current evidence is
 needed.
+
+## Verify a saved v3 assessment
+
+Version 0.1.4 adds the independent command below. It reads selected files and writes
+only local key history. The regular discovery command still uses default Ed25519
+assessments. Compact summaries are unsigned.
+
+Verify the release by a channel you already trust. The SHA-256 of the exact bundled
+public file `smithguard_client/schemas/bootstrap-v1.json` is
+`16a8e7746ca4e1f5e2740cc5cef162c4bc797b319d572426f9f9fc605ed4dd45`.
+The SHA-256 of the canonical signed keyset body for version 1 is
+`b0c790ae2964f98828048273b424ac53cddf5eafbb54de041508b40bb125c2ec`.
+Keep a trusted copy of these fingerprints separately from the API. A checksum
+obtained alongside a compromised download cannot authenticate that download.
+
+This example asks about one public npm version. Run in an empty private directory
+with the installed client's bin directory on PATH. The expected artifact comes
+from your request. Never derive it or the starting keys from the answer.
+
+```bash
+set -eu
+umask 077
+api=https://api.smithguard.io
+type=application/vnd.smithguard.assessment.v3+json
+printf '%s\n' '{"ecosystem":"npm","registry_host":"registry.npmjs.org","name":"event-stream","version":"3.3.6","digest":null,"public_visibility":"asserted_public"}' > expected.json
+curl -fsS --max-time 20 "$api/v1/keyset.json" -o keys.json
+actual=$(curl -fsS --max-time 20 -H "Accept: $type" -o answer.json -w '%{content_type}' "$api/v1/artifacts/assess?ecosystem=npm&name=event-stream&version=3.3.6")
+smithguard-verify-v3 --store ./trusted --keyset keys.json --coordinate expected.json --response answer.json --content-type "$actual"
+```
+
+After rotation, supply every version in order with repeated `--keyset` arguments.
+Use `/v1/keysets/1.json`, then version 2 and so on through the current keyset.
+A new root needs both old and new signatures. Expired ancestors authenticate
+history only. Keep the same private store. Missing links, older versions,
+conflicting bytes, wrong coordinates or an expired answer must stop a decision.
+After state loss, obtain an independent latest version and digest from a trusted
+operator before rebuilding. A fresh installation cannot detect replay of a
+still-valid older chain on its own. A valid signature authenticates the answer.
+Check source coverage, freshness, corrections and local applicability separately.

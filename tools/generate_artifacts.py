@@ -296,6 +296,85 @@ def _operation_parameters(
     return parameters
 
 
+def _v3_components() -> dict[str, Any]:
+    """Describe the wire format. Crypto, continuity and coordinate equality need a verifier."""
+
+    def exact(**fields):
+        return {
+            "type": "object",
+            "required": list(fields),
+            "properties": fields,
+            "additionalProperties": False,
+        }
+
+    def pair(*items):
+        return {"type": "array", "minItems": 2, "maxItems": 2, "prefixItems": list(items)}
+
+    def encoded(size):
+        length = 4 * ((size + 2) // 3)
+        return {
+            "type": "string",
+            "contentEncoding": "base64",
+            "minLength": length,
+            "maxLength": length,
+            "pattern": "^[A-Za-z0-9+/]+" + "=" * (-size % 3) + "$",
+        }
+
+    digest = {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+    version = {"type": "integer", "minimum": 1}
+    instant = {"type": "string", "format": "date-time"}
+    ed, ml = {"const": "Ed25519"}, {"const": "ML-DSA-65"}
+    keys = pair(
+        exact(algorithm=ed, public_key=encoded(32)), exact(algorithm=ml, public_key=encoded(1952))
+    )
+    proofs = pair(
+        exact(algorithm=ed, key_id=digest, value=encoded(64)),
+        exact(algorithm=ml, key_id=digest, value=encoded(3309)),
+    )
+    keyset = exact(
+        domain={"const": "smithguard/keyset/v3"},
+        deployment={"type": "string", "format": "uri"},
+        version=version,
+        previous={"oneOf": [{"type": "null"}, digest]},
+        issued=instant,
+        expires=instant,
+        roots=keys,
+        online=exact(role={"const": "assessment"}, keys=keys, issued=instant, expires=instant),
+        revoked={"type": "array", "items": digest},
+    )
+    keyset["if"] = {"properties": {"version": {"const": 1}}}
+    keyset["then"] = {"properties": {"previous": {"type": "null"}}}
+    keyset["else"] = {"properties": {"previous": digest}}
+    payload = {
+        "allOf": [
+            {"$ref": "#/components/schemas/PublicArtifactAssessment"},
+            {
+                "required": ["schema_version"],
+                "properties": {"schema_version": {"const": "2.5.0"}},
+                "not": {"required": ["signature"]},
+            },
+        ]
+    }
+    assessment = exact(
+        domain={"const": "smithguard/assessment/v3"},
+        schema_version={"const": "3.0.0"},
+        artifact={"$ref": "#/components/schemas/PublicArtifactInput"},
+        payload=payload,
+        issued=instant,
+        expires=instant,
+        keyset_version=version,
+        keyset_digest=digest,
+        algorithms=pair(ed, ml),
+        key_ids=pair(digest, digest),
+    )
+    return {
+        "V3Assessment": exact(signed=assessment, signatures=proofs),
+        "V3Keyset": exact(
+            signed=keyset, signatures=proofs, rotation={"oneOf": [{"const": []}, proofs]}
+        ),
+    }
+
+
 def _build_public_beta_openapi(
     schema: dict[str, Any],
     catalog: dict[str, Any],
@@ -361,7 +440,7 @@ def _build_public_beta_openapi(
         if operation["operation"] == "assess_public_artifact":
             entry["responses"]["200"]["content"][
                 "application/vnd.smithguard.assessment.v3+json"
-            ] = {"schema": {"type": "object"}}
+            ] = {"schema": {"$ref": "#/components/schemas/V3Assessment"}}
             entry["responses"]["406"] = {
                 "description": (
                     "The requested opt-in assessment profile is not available on this server."
@@ -442,7 +521,11 @@ def _build_public_beta_openapi(
     }
     for path, (operation_id, description) in public_documents.items():
         schema_ref = (
-            "#/components/schemas/PublicKeyDocument" if path.startswith("/v1/public-key") else None
+            "#/components/schemas/PublicKeyDocument"
+            if path.startswith("/v1/public-key")
+            else "#/components/schemas/V3Keyset"
+            if path.startswith("/v1/keyset")
+            else None
         )
         operation: dict[str, Any] = {
             "operationId": operation_id,
@@ -610,6 +693,7 @@ def _build_public_beta_openapi(
         }
     }
     all_components = {
+        **_v3_components(),
         **deepcopy(definitions),
         **deepcopy(BULLETIN_COMPONENTS),
         "EmergingLead": deepcopy(LEAD),

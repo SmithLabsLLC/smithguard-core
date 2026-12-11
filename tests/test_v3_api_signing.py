@@ -259,6 +259,21 @@ def test_configured_v3_serves_keysets_and_verifiable_dual_signed_assessments(
         assert v3_hit.headers["content-type"] == PROFILE_MEDIA_TYPE
         assert v3_hit.headers["x-smithguard-cache"] == "hit"
         assert v3_hit.headers["vary"] == "Accept"
+        from jsonschema import Draft202012Validator
+
+        spec = json.loads(
+            (ROOT / "src/smithguard/generated_artifacts/openapi-public-beta.json").read_bytes()
+        )
+        for name, value in (("V3Keyset", ks_current.json()), ("V3Assessment", v3_hit.json())):
+            validator = Draft202012Validator(
+                {"components": spec["components"], "$ref": "#/components/schemas/" + name}
+            )
+            validator.validate(value)
+            assert not validator.is_valid(dict(value, signatures=value["signatures"][::-1]))
+            assert not validator.is_valid(dict(value, signatures=value["signatures"][:1]))
+            assert not validator.is_valid(dict(value, extra=True))
+        value["signed"]["payload"]["signature"] = v2_resp.json()["signature"]
+        assert not validator.is_valid(value)
         verified_hit = client_v3.verify_assessment(
             trust_dir,
             pin,

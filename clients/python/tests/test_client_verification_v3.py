@@ -155,3 +155,83 @@ def test_client_v3_stateful_and_stateless_verification(tmp_path):
             now=NOW,
             media_type=v3.PROFILE_MEDIA_TYPE,
         )
+
+
+def test_bootstrap_public_material_only():
+    pin = v3.public_pin()
+    assert pin["deployment"] == "https://api.smithguard.io"
+    assert pin["version"] == 1
+    assert pin["digest"] == "b0c790ae2964f98828048273b424ac53cddf5eafbb54de041508b40bb125c2ec"
+    assert set(pin) == {"deployment", "version", "digest", "roots"}
+    v3.validate_public_pair(pin["roots"])
+
+
+def test_successor_old_and_new_stores_and_expired_history(tmp_path):
+    roots, new, online, next_online = (_pair() for _ in range(4))
+    first = _keyset(roots, online)
+    pin = dict(
+        deployment="test-deployment",
+        version=1,
+        roots=_pub(roots),
+        digest=v3.digest(first["signed"]),
+    )
+    second = _keyset(new, next_online, previous=first["signed"], old_roots=roots)
+    body = second["signed"]
+    body["issued"] = body["online"]["issued"] = "2026-12-04T15:04:00Z"
+    body["expires"] = body["online"]["expires"] = "2026-12-04T15:15:00Z"
+    second["signatures"] = _sign(body, roots)
+    second["rotation"] = _sign(body, new)
+    raw, successor = map(v2.canonical, (first, second))
+    then = datetime.fromisoformat("2026-12-04T15:09:00Z")
+    old = tmp_path / "old"
+    v3.accept_keyset(old, pin, raw, now=NOW)
+    assert v3.accept_keyset(old, pin, successor, now=then) == body
+    for store in (old, tmp_path / "new"):
+        assert v3.accept_chain(store, pin, [raw, successor], now=then) == body
+        with pytest.raises(ValueError, match="rollback"):
+            v3.accept_chain(store, pin, [raw], now=NOW)
+    with pytest.raises(ValueError):
+        v3.accept_chain(tmp_path / "missing", pin, [successor], now=then)
+    with pytest.raises(ValueError):
+        v3.accept_chain(tmp_path / "expired", pin, [raw], now=then)
+    with pytest.raises(ValueError):
+        v3.accept_chain(
+            tmp_path / "unsigned", pin, [raw, v2.canonical(dict(second, rotation=[]))], now=then
+        )
+    assert not (tmp_path / "unsigned").exists()
+
+
+def test_saved_response_cli(tmp_path, monkeypatch, capsys):
+    from smithguard_client import verify_saved
+
+    roots, online = _pair(), _pair()
+    packet = _keyset(roots, online)
+    pin = dict(
+        deployment="test-deployment",
+        version=1,
+        roots=_pub(roots),
+        digest=v3.digest(packet["signed"]),
+    )
+    monkeypatch.setattr(v3, "public_pin", lambda: pin)
+
+    class Clock:
+        @staticmethod
+        def now(zone):
+            return NOW
+
+    monkeypatch.setattr(verify_saved, "datetime", Clock)
+    payload = _v25_payload()
+    args = ["--content-type", v3.PROFILE_MEDIA_TYPE, "--store", str(tmp_path / "trust")]
+    for name, value in (
+        ("response", _assessment(payload, online, packet["signed"])),
+        ("coordinate", payload["artifact"]),
+        ("keyset", packet),
+    ):
+        path = tmp_path / name
+        path.write_bytes(v2.canonical(value))
+        args.extend(["--" + name, str(path)])
+    verify_saved.main(args)
+    assert json.loads(capsys.readouterr().out)["result"] == payload["result"]
+    (tmp_path / "coordinate").write_text("{}")
+    with pytest.raises(SystemExit):
+        verify_saved.main(args)

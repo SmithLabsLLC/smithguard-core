@@ -100,8 +100,8 @@ def test_assess_public_artifact_skill_files_and_schema_250_parity() -> None:
         assert "Go Vulnerability Database" in normalized
         assert "RustSec Advisory Database" in normalized
 
-    assert "smithguard-client 0.1.3" in operating_guide_md
-    assert "clients 0.1.1 through 0.1.3" in operating_guide_md
+    assert "smithguard-client 0.1.4" in operating_guide_md
+    assert "clients 0.1.1 through 0.1.4" in operating_guide_md
     assert "start a fresh run without `--resume`" in operating_guide_md
     assert "nonempty `source_freshness[]`" in operating_guide_md
     assert "candidate (`not_affected`)" in operating_guide_md
