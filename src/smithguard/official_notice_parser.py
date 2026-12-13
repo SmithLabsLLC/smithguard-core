@@ -81,6 +81,34 @@ def html_text(value):
     return " ".join(" ".join(parser.parts).split())
 
 
+def php_context(entry):
+    """Read visible HTML or XHTML from a single Atom content element."""
+    fields = entry.findall(ATOM + "content")
+    if len(fields) != 1:
+        raise NoticeError("notice_content_changed")
+    content = fields[0]
+    kind = content.get("type")
+    if kind == "html" and not len(content):
+        return html_text(content.text or "")
+    if kind == "xhtml":
+        if len(content) != 1 or content[0].tag != XHTML + "div":
+            raise NoticeError("notice_content_changed")
+    elif kind != "html":
+        raise NoticeError("notice_content_changed")
+
+    def visible(node):
+        if node.tag.rsplit("}", 1)[-1].lower() in {"script", "style"}:
+            return
+        if node.text:
+            yield node.text
+        for child in node:
+            yield from visible(child)
+            if child.tail:
+                yield child.tail
+
+    return " ".join(" ".join(visible(content)).split())
+
+
 def one_text(node, tag):
     values = node.findall(tag)
     if len(values) != 1 or values[0].text is None:
@@ -214,29 +242,7 @@ def parse_feed(
         if modified and (modified < published or modified > now + timedelta(minutes=5)):
             raise NoticeError("notice_modified_invalid")
         encoded = ET.tostring(entry, encoding="utf-8")
-        if source == "php":
-            content = entry.find(ATOM + "content")
-            if (
-                content is None
-                or content.get("type") != "xhtml"
-                or len(content) != 1
-                or content[0].tag != XHTML + "div"
-            ):
-                raise NoticeError("notice_content_changed")
-
-            # Keep adjacent text while excluding executable/style subtrees.
-            def visible(node):
-                if node.tag not in {XHTML + "script", XHTML + "style"}:
-                    if node.text:
-                        yield node.text
-                    for child in node:
-                        yield from visible(child)
-                        if child.tail:
-                            yield child.tail
-
-            context = " ".join(" ".join(visible(content)).split())
-        else:
-            context = html_text(one_text(entry, CONTENT))
+        context = php_context(entry) if source == "php" else html_text(one_text(entry, CONTENT))
         if len(context) > 64 * 1024 or not context:
             raise NoticeError("notice_content_budget")
         if not SECURITY.search(title + " " + context) and url not in known_urls:
