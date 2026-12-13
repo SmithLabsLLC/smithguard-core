@@ -192,3 +192,48 @@ def test_nested_or_oversized_xml_is_refused():
     for body in [b"x" * (2 * 1024 * 1024 + 1), feed("<x>" * 40 + "</x>" * 40)]:
         with pytest.raises(m.NoticeError):
             m.parse_feed("php", body, now=NOW)
+
+
+def html_notice(text, **kwargs):
+    xml = entry(**kwargs)
+    return xml[: xml.index("<content")] + f'<content type="html">{text}</content></entry>'
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        "<p>First</p><script>hidden</script><p>last</p>",
+        "&lt;p&gt;First&lt;/p&gt;&lt;style&gt;hidden&lt;/style&gt;&lt;p&gt;last&lt;/p&gt;",
+        "<p>First<STYLE>hidden</STYLE> last</p>",
+    ],
+)
+def test_html_notices_preserve_visible_text(markup):
+    (notice,) = m.parse_feed("php", feed(html_notice(markup)), now=NOW)
+    assert notice.context == "First last"
+    assert notice.url == URL
+
+
+def test_html_excludes_hidden_keywords_and_preserves_next_notice():
+    other = html_notice(
+        "<p>Tickets</p><script>security</script>",
+        url="https://www.php.net/archive/2026.php#2026-10-20-2",
+        title="Conference",
+    )
+    (notice,) = m.parse_feed("php", feed(other + entry()), now=NOW)
+    assert notice.url == URL
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        html_notice("<script>hidden</script>"),
+        html_notice("<p>Update</p>", url="https://example.org/archive/2026.php#2026-10-20-1"),
+        html_notice("x" * 65537),
+        html_notice("Update").replace('type="html"', 'type="unknown"'),
+        html_notice("Update").replace("</entry>", '<content type="html">More</content></entry>'),
+        entry().replace('xmlns="http://www.w3.org/1999/xhtml"', 'xmlns="urn:other"'),
+    ],
+)
+def test_invalid_notice_content_still_refused(item):
+    with pytest.raises(m.NoticeError):
+        m.parse_feed("php", feed(item), now=NOW)
