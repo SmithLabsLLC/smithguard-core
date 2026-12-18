@@ -104,8 +104,15 @@ def project_facts(evidence, registry, *, now):
     unknowns = ["Applicability to any particular installation has not been assessed."]
     if not fixes:
         unknowns.append("Fixes and workarounds are not extracted here; check the linked source.")
-    if omitted:
-        unknowns.append(f"{omitted} package or range facts were omitted from this bounded summary.")
+    omitted_categories = facts.get("omitted_categories", [])
+    notice = ""
+    if omitted_categories:
+        notice = f" Some details were omitted ({', '.join(omitted_categories)})."
+    elif omitted:
+        # Historical projections may have stored a sentinel as an exact count.
+        notice = " Some package, condition or fix details were omitted."
+    if notice:
+        unknowns.append(notice.strip() + " Consult the source for the full list.")
     if facts.get("alias_omissions", 0):
         unknowns.append(
             f"{facts['alias_omissions']} additional identifiers were omitted; "
@@ -115,6 +122,7 @@ def project_facts(evidence, registry, *, now):
         f"{publisher} "
         + ("withdrew" if withdrawn else "published")
         + f" security advisory {identity}."
+        + notice
     )
     if subjects:
         summary += " Listed products or packages: " + ", ".join(subjects[:4]) + "."

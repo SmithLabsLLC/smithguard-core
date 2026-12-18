@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import fcntl
 import hashlib
-import json
 import os
 import tempfile
 from contextlib import contextmanager
@@ -16,7 +15,6 @@ from pathlib import Path
 from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa
-from jsonschema import Draft202012Validator, FormatChecker
 
 from smithguard_client import verification as _client
 
@@ -259,8 +257,7 @@ def _verify_envelope_against_keyset(
         "full assessment payload required",
     )
     _require(body["artifact"] == payload["artifact"] == coordinate, "artifact mismatch")
-    schema = json.loads(files("smithguard_client.schemas").joinpath("assessment.json").read_text())
-    Draft202012Validator(schema, format_checker=FormatChecker()).validate(payload)
+    _client.assessment_validator().validate(payload)
     return payload, body
 
 

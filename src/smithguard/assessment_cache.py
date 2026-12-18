@@ -136,23 +136,28 @@ class AssessmentResponseCache:
         key = canonical_json_bytes(identity)
         with self._lock:
             cached = self.values.get(key)
-            if cached is not None:
-                if cached.created_at <= now < cached.expires_at and cached.watermark == watermark:
-                    self.values.move_to_end(key)
-                    completed = loop.create_future()
-                    completed.set_result(None)
-                    # Each caller owns its decoded value; the cache retains only
-                    # bytes, never a multiply copied Python response graph.
-                    return json.loads(cached.payload), completed, False
-                self._remove(key)
-            existing = self._inflight.get(key)
-            if existing is not None:
-                return None, existing, False
-            if len(self._inflight) >= self.max_inflight:
-                raise AssessmentCacheCapacityError("assessment work is at capacity")
-            future = loop.create_future()
-            self._inflight[key] = future
-            return None, future, True
+            if (
+                cached is not None
+                and cached.created_at <= now < cached.expires_at
+                and cached.watermark == watermark
+            ):
+                self.values.move_to_end(key)
+            else:
+                if cached is not None:
+                    self._remove(key)
+                existing = self._inflight.get(key)
+                if existing is not None:
+                    return None, existing, False
+                if len(self._inflight) >= self.max_inflight:
+                    raise AssessmentCacheCapacityError("assessment work is at capacity")
+                future = loop.create_future()
+                self._inflight[key] = future
+                return None, future, True
+
+        # Retain an immutable payload while decoding outside the shared lock.
+        completed = loop.create_future()
+        completed.set_result(None)
+        return json.loads(cached.payload), completed, False
 
     def complete(
         self,

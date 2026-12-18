@@ -402,3 +402,26 @@ def test_reconciliation_replay_and_continuation_mismatch_fail_closed(database) -
                 },
             )
         assert session.scalar(select(func.count()).select_from(SourceReconciliationRunRecord)) == 1
+
+
+def test_validated_coverage_rechecks_bytes_freshness_and_size(database, monkeypatch):
+    from smithguard import service
+
+    reader = SmithGuardService(clock=lambda: NOW)
+    service._validated_coverage.cache_clear()
+    with Session(database.engine) as session:
+        first = reader.get_source_coverage(session)
+        first["source_lanes"].clear()
+        again = reader.get_source_coverage(session)
+        assert again["source_lanes"]
+        assert service._validated_coverage.cache_info().hits == 1
+        reader._max_output_bytes = 1
+        with pytest.raises(service.ResponseLimitExceeded):
+            reader.get_source_coverage(session)
+
+        def expired(*args, **kwargs):
+            raise RuntimeError("expired coverage")
+
+        monkeypatch.setattr(service, "build_coverage_report", expired)
+        with pytest.raises(RuntimeError, match="expired coverage"):
+            reader.get_source_coverage(session)

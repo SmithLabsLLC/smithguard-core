@@ -858,10 +858,10 @@ def test_catalog_isolates_a_malformed_record_and_discloses_omission(database, mo
     )
     original = bulletin_catalog.candidate
 
-    def candidate(session, source, row, *, now):
+    def candidate(session, source, row, *, now, **batch):
         if row.upstream_record_id == bad["ghsa_id"]:
             raise KeyError("type")
-        return original(session, source, row, now=now)
+        return original(session, source, row, now=now, **batch)
 
     monkeypatch.setattr(bulletin_catalog, "candidate", candidate)
     report = run(database, source="ghsa-bulletin")

@@ -77,8 +77,11 @@ def atom_feed(session, page, *, now, query):
             + urlencode({**query, "cursor": page["next_cursor"]}),
         },
     )
+    details = store.current_details(
+        session, (item["bulletin_id"] for item in page["items"]), now=now
+    )
     for event in page["items"]:
-        record = store.detail(session, event["bulletin_id"], now=now)
+        record = details[event["bulletin_id"]]
         entry = SubElement(root, "entry")
         SubElement(entry, "id").text = f"urn:smithguard:bulletin-event:v1:{event['sequence']}"
         SubElement(entry, "updated").text = event["occurred_at"]

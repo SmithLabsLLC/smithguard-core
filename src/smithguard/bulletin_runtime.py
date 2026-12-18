@@ -85,6 +85,8 @@ def status_tick(session, *, registry, grant_reader=current_grant, now):
     ).all()
     if len(source_ids) > 100:
         raise BulletinError("bulletin_source_inventory_limit")
+    policies = {}
+    permitted = {}
     for source_id in source_ids:
         try:
             profile = registry.get(source_id)
@@ -102,29 +104,33 @@ def status_tick(session, *, registry, grant_reader=current_grant, now):
                     else prohibited
                 )
                 target.update(rule["fields"])
-            # A narrower field rule can revoke old public bytes without revoking
-            # the entire publisher. Inspect historical references as well.
-            bad_fields = session.scalars(
-                select(BulletinPublicVersion.bulletin_id)
-                .select_from(BulletinPublicVersion, refs)
-                .where(
-                    BulletinPublicVersion.tombstoned.is_(False),
-                    refs.c.value.op("->>")("source_id") == source_id,
-                    ~refs.c.value.op("->")("used_fields").op("<@")(
-                        cast(sorted(allowed - prohibited), JSONB)
-                    ),
-                )
-                .distinct()
-                .order_by(BulletinPublicVersion.bulletin_id)
-                .limit(501 - changed)
-            ).all()
-            remaining = 500 - changed
-            for identity in bad_fields[:remaining]:
-                store.tombstone(session, identity, now=now)
-                changed += 1
-            if len(bad_fields) > remaining:
-                stream.status_checked_at = None
-                return {"status": "incomplete", "changed": changed}
+            permitted[source_id] = sorted(allowed - prohibited)
+        policies[source_id] = (revoked, overdue, disabled)
+
+    # Scan all public revisions once for narrowed permissions, independent of
+    # the number of approved sources. A withdrawal wins over a stale marker.
+    if permitted:
+        source = refs.c.value.op("->>")("source_id")
+        fields = cast(permitted, JSONB).op("->")(source)
+        bad_fields = session.scalars(
+            select(BulletinPublicVersion.bulletin_id)
+            .select_from(BulletinPublicVersion, refs)
+            .where(
+                BulletinPublicVersion.tombstoned.is_(False),
+                source.in_(list(permitted)),
+                refs.c.value.op("->")("used_fields").op("<@")(fields).is_not(True),
+            )
+            .distinct()
+            .order_by(BulletinPublicVersion.bulletin_id)
+            .limit(501)
+        ).all()
+        for identity in bad_fields[:500]:
+            store.tombstone(session, identity, now=now)
+            changed += 1
+        if len(bad_fields) > 500:
+            stream.status_checked_at = None
+            return {"status": "incomplete", "changed": changed}
+    for source_id, (revoked, overdue, disabled) in policies.items():
         if not (revoked or overdue or disabled):
             continue
         reason = "rights_review_due" if overdue and stream.mode != "paused" else "policy_paused"

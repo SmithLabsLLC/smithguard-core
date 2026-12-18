@@ -602,14 +602,36 @@ def source_status(session, *, now):
     }
 
 
-def _source_observation(session, row, *, now):
+def _statuses(session, rows):
+    from smithguard.bulletin_sources import NETWORK_SOURCES
+
+    keys = {
+        row.source_key
+        for row, *_ in rows
+        if row.source_key in FEED_SOURCES and row.source_key not in NETWORK_SOURCES
+    }
+    if not keys:
+        return {}
+    return {
+        source.source_key: source
+        for source in session.scalars(
+            select(BulletinSourceStatus).where(BulletinSourceStatus.source_key.in_(keys))
+        )
+    }
+
+
+def _source_observation(session, row, *, now, statuses=None):
     from smithguard.bulletin_sources import CATALOG_SOURCES, NETWORK_SOURCES
 
     if row.source_key in NETWORK_SOURCES:
         return None, None  # Detail evidence has its own deadline; coverage is separate.
     if row.source_key not in FEED_SOURCES:
         return None, None
-    source = session.get(BulletinSourceStatus, row.source_key)
+    source = (
+        session.get(BulletinSourceStatus, row.source_key)
+        if statuses is None
+        else statuses.get(row.source_key)
+    )
     if source is None:
         return ("unavailable", "source_not_observed"), None
     deadline = source.last_success_at + timedelta(minutes=75) if source.last_success_at else None
@@ -694,6 +716,38 @@ def detail(session, identity, *, now, revision=None):
         mode=stream.mode if stream else "paused",
         source_observation=_source_observation(session, row, now=now),
     )
+
+
+def current_details(session, identities, *, now):
+    """Resolve a bounded event page once. Events retain their original order."""
+    keys = {require_id(identity) for identity in identities}
+    if not keys:
+        return {}
+    if len(keys) > 100:
+        raise BulletinError("bulletin_limit_invalid")
+    rows = session.execute(
+        select(BulletinCurrent, BulletinPublicVersion)
+        .join(
+            BulletinPublicVersion,
+            (BulletinCurrent.bulletin_id == BulletinPublicVersion.bulletin_id)
+            & (BulletinCurrent.revision == BulletinPublicVersion.revision),
+        )
+        .where(BulletinCurrent.bulletin_id.in_(keys))
+    ).all()
+    if len(rows) != len(keys):
+        raise BulletinError("bulletin_not_found")
+    statuses = _statuses(session, rows)
+    stream = session.get(BulletinStream, "v1")
+    return {
+        row.bulletin_id: render(
+            row,
+            version,
+            now=now,
+            mode=stream.mode if stream else "paused",
+            source_observation=_source_observation(session, row, now=now, statuses=statuses),
+        )
+        for row, version in rows
+    }
 
 
 def encode_cursor(payload):
@@ -853,13 +907,14 @@ def snapshot(
     else:
         query = query.order_by(BulletinCurrent.bulletin_id)
     rows = session.execute(query.limit(limit + 1)).all()
+    statuses = _statuses(session, rows[:limit])
     items = [
         render(
             row,
             version,
             now=now,
             mode=status["mode"],
-            source_observation=_source_observation(session, row, now=now),
+            source_observation=_source_observation(session, row, now=now, statuses=statuses),
         )
         for row, version, *_ in rows[:limit]
     ]
