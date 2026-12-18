@@ -30,13 +30,39 @@ CATALOG = "https://www.cisa.gov/known-exploited-vulnerabilities-catalog"
 MAX_CATALOG = 20_000
 
 
+def _catalog_page(session, snapshot, subjects):
+    """Bind immutable facts and payloads for just the current bounded page."""
+    if not subjects:
+        return {}
+    rows = session.execute(
+        select(SupplementalFactRecord, SupplementalPayloadRecord)
+        .outerjoin(
+            SupplementalPayloadRecord,
+            SupplementalPayloadRecord.payload_sha256 == SupplementalFactRecord.payload_sha256,
+        )
+        .where(
+            SupplementalFactRecord.snapshot_id == snapshot.snapshot_id,
+            SupplementalFactRecord.subject_id.in_(subjects),
+        )
+    )
+    return {row.subject_id: (row, payload) for row, payload in rows}
+
+
 def fact(session, snapshot, cve):
     row = session.get(SupplementalFactRecord, (snapshot.snapshot_id, cve))
+    payload = (
+        session.get(SupplementalPayloadRecord, row.payload_sha256)
+        if row is not None and row.document is None
+        else None
+    )
+    return _verified_fact(snapshot, cve, row, payload)
+
+
+def _verified_fact(snapshot, cve, row, payload):
     if row is None:
         return None
     value = row.document
     if value is None:
-        payload = session.get(SupplementalPayloadRecord, row.payload_sha256)
         if (
             payload is None
             or sha256_id(canonical_json_bytes(payload.document)) != row.payload_sha256
@@ -256,9 +282,9 @@ def run(session, *, registry, grant_reader, now):
             )
     changes, blocked = 0, 0
 
-    def process(cve):
+    def process(cve, page):
         nonlocal changes, blocked
-        value = fact(session, snapshot, cve)
+        value = _verified_fact(snapshot, cve, *page.get(cve, (None, None)))
         identity = content_id({"source_key": "kev", "source_record_id": cve})
         current = session.get(BulletinCurrent, identity)
         if current and current.tombstoned:
@@ -339,9 +365,10 @@ def run(session, *, registry, grant_reader, now):
         .limit(MAX_KEV_VERIFICATIONS)
     ).all()
     checked = set()
+    page = _catalog_page(session, snapshot, [r.document["source_record_id"] for _, r in due_rows])
     for current, revision in due_rows:
         checked.add(current.bulletin_id)
-        process(revision.document["source_record_id"])
+        process(revision.document["source_record_id"], page)
     # Select only changed, absent or returning identities. An unchanged six-hour
     # catalog must not require an 80/hour walk of all 1,000 surviving identities.
     # Deadline renewals remain independently bounded above; the join is bounded
@@ -394,8 +421,11 @@ def run(session, *, registry, grant_reader, now):
         .order_by(BulletinCurrent.bulletin_id)
         .limit(81)
     ).all()
+    page = _catalog_page(
+        session, snapshot, [r.document["source_record_id"] for _, r in current_rows[:80]]
+    )
     for _current, revision in current_rows[:80]:
-        if not process(revision.document["source_record_id"]):
+        if not process(revision.document["source_record_id"], page):
             break
     state["current_done"] = len(current_rows) <= 80 and not blocked
     if target is not None and not state["new_done"]:
@@ -417,8 +447,9 @@ def run(session, *, registry, grant_reader, now):
             .order_by(SupplementalFactRecord.subject_id)
             .limit(21)
         ).all()
+        page = _catalog_page(session, snapshot, candidates[:20])
         for cve in candidates[:20]:
-            if not process(cve):
+            if not process(cve, page):
                 break
             state["new_after"] = cve
         if len(candidates) <= 20 and not blocked:

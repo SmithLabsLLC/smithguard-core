@@ -249,23 +249,24 @@ def _openssf_catalog_validation_page(before: str | None = None):
     if before is not None:
         latest_query = latest_query.where(AdvisoryCatalogRecord.upstream_record_id < before)
     latest = latest_query.subquery()
-    package_count = (
-        select(func.count())
-        .select_from(AdvisoryPackageRecord)
-        .where(
-            AdvisoryPackageRecord.source_id == latest.c.source_id,
-            AdvisoryPackageRecord.upstream_record_id == latest.c.upstream_record_id,
-            AdvisoryPackageRecord.revision == latest.c.revision,
+    package = AdvisoryPackageRecord
+    return (
+        select(
+            latest.c.upstream_record_id,
+            latest.c.source_sha256,
+            latest.c.state,
+            func.count(package.entry_key).label("package_count"),
         )
-        .correlate(latest)
-        .scalar_subquery()
+        .select_from(latest)
+        .outerjoin(
+            package,
+            (package.source_id == latest.c.source_id)
+            & (package.upstream_record_id == latest.c.upstream_record_id)
+            & (package.revision == latest.c.revision),
+        )
+        .group_by(latest.c.upstream_record_id, latest.c.source_sha256, latest.c.state)
+        .order_by(latest.c.upstream_record_id.desc())
     )
-    return select(
-        latest.c.upstream_record_id,
-        latest.c.source_sha256,
-        latest.c.state,
-        package_count.label("package_count"),
-    ).order_by(latest.c.upstream_record_id.desc())
 
 
 def _read_catalog_validation(

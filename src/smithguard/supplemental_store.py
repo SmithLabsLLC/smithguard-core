@@ -174,7 +174,13 @@ def append_snapshot(
         total += len(body)
         if len(body) > MAX_FACT_BYTES or total > MAX_SNAPSHOT_BYTES:
             raise SupplementalStoreError("source facts exceed the bounded snapshot")
-        checked.append((subject, dict(fact)))
+        checked.append(
+            (
+                subject,
+                dict(fact),
+                sha256_id(body) if len(body) >= SHARED_PAYLOAD_MIN_BYTES else None,
+            )
+        )
     advisory_xact_lock(session, f"supplemental-source:{source_id}:{mode}")
     previous = latest_snapshot(session, source_id, mode=mode)
     if previous is not None and observed_at < previous.observed_at:
@@ -203,7 +209,7 @@ def append_snapshot(
                 )
             ),
         }
-        for key, value in checked
+        for key, value, _ in checked
     ]
     record = SupplementalSnapshotRecord(
         **values,
@@ -227,13 +233,10 @@ def append_snapshot(
     # Compute evidence hashes above from the complete original document. Storage
     # normalization must never alter the historical fact or snapshot hash format.
     payloads = {}
-    for row in fact_rows:
-        row["payload_sha256"] = None
-        body = canonical_json_bytes(row["document"])
-        if len(body) >= SHARED_PAYLOAD_MIN_BYTES:
-            digest = sha256_id(body)
+    for row, (_, _, digest) in zip(fact_rows, checked, strict=True):
+        row["payload_sha256"] = digest
+        if digest is not None:
             payloads[digest] = {"payload_sha256": digest, "document": row["document"]}
-            row["payload_sha256"] = digest
             row["document"] = None
     # Deterministic ordering also keeps concurrent sources from taking conflicting
     # unique-key locks in opposite order. Existing immutable payloads are untouched.

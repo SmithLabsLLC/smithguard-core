@@ -135,7 +135,7 @@ def run(
         supplied = facts.get(item["installation_id"])
         if supplied is not None:
             item["local_facts"] = supplied
-            item["local_facts_fresh_at_start"] = facts_current(supplied)
+            item["local_facts_fresh_at_start"] = facts_current(supplied, clock())
     state["stale_fact_sets_at_start"] = sum(
         item.get("local_facts_fresh_at_start") is False for item in report["installations"]
     )
@@ -309,7 +309,13 @@ def run(
         item["run_status"] = row["status"] if row else "skipped"
         item["run_reason"] = row.get("reason") if row else item["reason"]
         supplied = facts.get(item["installation_id"])
-        if supplied and not facts_current(supplied):
+        checked_at = clock() if supplied else None
+        if supplied and not facts_current(supplied, checked_at):
+            answer = answers.get(coordinate_id(coord)) if coord else None
+            if answer is not None and not answer.eligible_at(checked_at):
+                item["local_applicability_status"] = "answer_expired_not_evaluated"
+                report["interpretation_complete"] = False
+                continue
             item["local_applicability_status"] = "facts_supplied_stale_not_evaluated"
             report["interpretation_complete"] = False
             continue
@@ -323,7 +329,6 @@ def run(
             row
             and "assessment" in row
             and supplied
-            and facts_current(supplied)
             and row["assessment"]["current_decision_eligible"]
         ):
             if supplied:
@@ -331,7 +336,7 @@ def run(
                 report["interpretation_complete"] = False
             continue
         answer = answers.get(coordinate_id(coord))
-        if answer is None or not answer.eligible_at(clock()):
+        if answer is None or not answer.eligible_at(checked_at):
             # The signed answer stays visible as history; no new local condition is
             # derived from an answer or key observation that has aged out.
             item["local_applicability_status"] = "answer_expired_not_evaluated"
@@ -345,19 +350,24 @@ def run(
             continue
         item["local_applicability_status"] = "listed_conditions_evaluated"
         exhausted = False
-        expired_mid = False
+        expired_mid = None
         for incident in assessment["incidents"]:
             for source in incident["source_reports"]:
                 # GPT review round 3: recheck the answer and key before every condition
                 # result, so none is derived after the key observation ages out.
-                if not answer.eligible_at(clock()):
-                    expired_mid = True
+                evaluated_at = clock()
+                if not answer.eligible_at(evaluated_at):
+                    expired_mid = "answer_expired_during_evaluation"
+                    break
+                if not facts_current(supplied, evaluated_at):
+                    expired_mid = "facts_expired_during_evaluation"
                     break
                 context = source.get("source_context")
                 result = {
                     "incident_id": incident["incident_id"],
                     "source_id": source["source_id"],
                     "upstream_record_id": source["upstream_record_id"],
+                    "evaluated_at": evaluated_at.isoformat().replace("+00:00", "Z"),
                     "outcome": evaluate_conditions(
                         context.get("conditions", {}) if context else {}, supplied["values"]
                     ),
@@ -379,7 +389,7 @@ def run(
                 break
         if expired_mid:
             # Results derived before the recheck stay; the rest are omitted.
-            item["local_applicability_status"] = "answer_expired_during_evaluation"
+            item["local_applicability_status"] = expired_mid
             item["local_applicability_omitted"] = total - len(item["local_applicability"])
             report["interpretation_complete"] = False
         elif exhausted:
@@ -391,6 +401,13 @@ def run(
     exported_at = clock()
     # GPT review round 3: the export time is the moment these freshness decisions describe.
     report["exported_at"] = exported_at.isoformat().replace("+00:00", "Z")
+    for item in report["installations"]:
+        if supplied := item.get("local_facts"):
+            current = facts_current(supplied, exported_at)
+            item["local_facts_fresh_at_export"] = current
+            if not current and item["local_applicability_status"] == "listed_conditions_evaluated":
+                item["local_applicability_status"] = "facts_expired_before_export"
+                report["interpretation_complete"] = False
     expired = {
         identity
         for identity, answer in answers.items()
@@ -486,6 +503,6 @@ def validate_facts(facts, installation_ids):
     return copy.deepcopy(facts)
 
 
-def facts_current(supplied):
+def facts_current(supplied, now):
     stamp = datetime.fromisoformat(supplied["observed_at"].replace("Z", "+00:00"))
-    return 0 <= (datetime.now(UTC) - stamp).total_seconds() <= 300
+    return 0 <= (now - stamp).total_seconds() <= 300

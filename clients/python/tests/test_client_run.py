@@ -503,8 +503,8 @@ def test_every_supplied_unevaluated_fact_set_is_counted(tmp_path, monkeypatch, k
     }
     reader = Reader(ReadFailure("synthetic_failure") if kind == "failed" else None)
     if kind == "expired":
-        current = iter([True, False])
-        monkeypatch.setattr(module, "facts_current", lambda supplied: next(current))
+        current = iter([True, False, False])
+        monkeypatch.setattr(module, "facts_current", lambda supplied, now: next(current))
     if kind == "no_sources":
 
         def no_sources(coord):
@@ -949,3 +949,103 @@ def test_older_compact_report_without_the_active_count_still_renders(tmp_path, m
         row["assessment"].pop("preliminary_active_warning_count", None)
     assert b"evidence" in text_report(report).lower()
     assert b"<html" in html_report(report)
+
+
+@pytest.mark.parametrize("age", [299, 300, 301, -1])
+def test_target_facts_rechecked_for_each_source(tmp_path, monkeypatch, age):
+    import importlib
+    from datetime import UTC, datetime, timedelta
+
+    module = importlib.import_module("smithguard_client.run")
+    preview = make_preview(tmp_path)
+    focus = next(
+        i["installation_id"]
+        for i in preview["installations"]
+        if i["coordinate"] in preview["coordinates"]
+    )
+    now = datetime.now(UTC)
+    observed = now - timedelta(seconds=299)
+    facts = {
+        focus: dict(
+            target="fixture",
+            observed_at=observed.isoformat(),
+            evidence="synthetic",
+            values={"os": "linux"},
+        )
+    }
+
+    class Two(Reader):
+        def assess(self, coord):
+            base = verified(coord, at=now)
+            doc = base.document
+            sources = doc["incidents"][0]["source_reports"]
+            second = copy.deepcopy(sources[0])
+            second["upstream_record_id"] += "-two"
+            sources.append(second)
+            return replace(base, original=canonical(doc))
+
+    current = now
+    evaluate = module.evaluate_conditions
+
+    def advance(*args):
+        nonlocal current
+        current = observed + timedelta(seconds=age)
+        return evaluate(*args)
+
+    monkeypatch.setattr(module, "evaluate_conditions", advance)
+    report, _ = run(
+        preview, preview["approval_sha256"], reader=Two(), clock=lambda: current, local_facts=facts
+    )
+    item = next(i for i in report["installations"] if i["installation_id"] == focus)
+    assert len(item["local_applicability"]) == (2 if age in {299, 300} else 1)
+    assert item["local_facts_fresh_at_export"] is (age in {299, 300})
+    assert item["local_applicability"][0]["evaluated_at"] == now.isoformat().replace("+00:00", "Z")
+    if age == 301:
+        assert item["local_applicability_status"] == "facts_expired_during_evaluation"
+        assert item["local_applicability_omitted"] == 1
+    assert report["interpretation_complete"] is (age in {299, 300})
+
+
+def test_segmented_resume_rechecks_after_export_expiry(tmp_path):
+    import hashlib
+    from datetime import UTC, datetime, timedelta
+
+    from smithguard_client.discovery import POLICY_VERSION
+    from smithguard_client.progress import PAGE, Progress, read_progress
+
+    at = datetime(2026, 12, 18, tzinfo=UTC)
+    preview = dict(
+        coordinates=[artifact(f"example-{i}", "1.0") for i in range(PAGE + 1)],
+        policy_version=POLICY_VERSION,
+        installations=[],
+        scopes=[],
+        relationships=[],
+        gaps=[],
+        discovery_complete=True,
+    )
+    preview["approval_sha256"] = hashlib.sha256(canonical(preview)).hexdigest()
+
+    class FixedReader(Reader):
+        def assess(self, coord):
+            self.calls.append(coord)
+            return verified(coord, at=at)
+
+    resume = None
+    with PrivateDirectory(str(tmp_path)) as d:
+        for age in (301, 0):
+            now = at + timedelta(seconds=age)
+            reader = FixedReader()
+            save = Progress(d)
+            report, state = run(
+                preview,
+                preview["approval_sha256"],
+                reader=reader,
+                resume=resume,
+                checkpoint=save,
+                clock=lambda instant=now: instant,
+            )
+            assert len(reader.calls) == PAGE + 1
+            assert len(report["expired_answer_coordinates"]) == (PAGE + 1 if age else 0)
+            assert report["evidence_complete"] is (age == 0)
+            resume = read_progress(d, save.filename)
+            assert resume["coordinates"] == state["coordinates"]

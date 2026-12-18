@@ -32,6 +32,13 @@ CITATION = re.compile(
 )
 
 
+ARTIFACT_VALIDATOR = Draft202012Validator(contract.ARTIFACT)
+FIX_VALIDATOR = Draft202012Validator(contract.FIX)
+BOUND_VALIDATOR = Draft202012Validator(contract.BOUND)
+VERSION_VALIDATOR = Draft202012Validator(contract.VERSION_TEXT)
+RECORD_VALIDATOR = Draft202012Validator(contract.RECORD_ID)
+
+
 class SummaryRejected(ValueError):
     def __init__(self, code: str) -> None:
         self.code = code
@@ -71,7 +78,7 @@ def validate_summary_identity(document: dict, expected_artifact: dict) -> dict:
         expected = normalized(expected_artifact)
         if evidence_identity(source) != evidence_identity(expected):
             raise ValueError("different identity")
-        validator = Draft202012Validator(contract.ARTIFACT)
+        validator = ARTIFACT_VALIDATOR
         # Validate both the cached source artifact and caller artifact under the closed
         # ecosystem/registry rules. Container evidence (oci/docker) is cache-shared by
         # digest across registries (AUD-07) and reprojected with the caller's registry_host.
@@ -89,9 +96,16 @@ def _select(document: dict, schema: dict) -> dict:
     return {key: deepcopy(document[key]) for key in schema["properties"]}
 
 
-def _bounded_items(values: list, schema: dict, maximum: int) -> list:
-    validator = Draft202012Validator(schema)
-    return [deepcopy(value) for value in values if validator.is_valid(value)][:maximum]
+def _bounded_items(values: list, validator: Draft202012Validator, maximum: int) -> list:
+    if maximum <= 0:
+        return []
+    result = []
+    for value in values:
+        if validator.is_valid(value):
+            result.append(deepcopy(value))
+            if len(result) == maximum:
+                break
+    return result
 
 
 _RUSTSEC_BLOB_RE = re.compile(
@@ -195,7 +209,7 @@ def _source(source: dict, *, unresolved: bool) -> dict:
             {key: value for key, value in fix.items() if key in contract.FIX["properties"]}
             for fix in source["fix_evidence"]
         ],
-        contract.FIX,
+        FIX_VALIDATOR,
         8,
     )
     simple["range_bound_evidence"] = _bounded_items(
@@ -203,11 +217,11 @@ def _source(source: dict, *, unresolved: bool) -> dict:
             {key: value for key, value in bound.items() if key in contract.BOUND["properties"]}
             for bound in source["range_bound_evidence"]
         ],
-        contract.BOUND,
+        BOUND_VALIDATOR,
         8,
     )
     simple["source_fixed_versions"] = _bounded_items(
-        source["source_fixed_versions"], contract.VERSION_TEXT, 20
+        source["source_fixed_versions"], VERSION_VALIDATOR, 20
     )
     simple["fix_evidence_incomplete"] = source["fix_evidence_incomplete"] or any(
         len(simple[key]) != len(source[key])
@@ -233,7 +247,7 @@ def _incident(incident: dict, unresolved_sources: set[str]) -> dict:
     # A compact answer cannot represent those facts without their source credit.
     if any(row["source_id"] in contract.CREDITED_SOURCES for row in incident["source_reports"][4:]):
         raise SummaryRejected("summary_limit_exceeded")
-    result["aliases"] = _bounded_items(incident["aliases"], contract.RECORD_ID, 20)
+    result["aliases"] = _bounded_items(incident["aliases"], RECORD_VALIDATOR, 20)
     result["citations"] = [
         url for url in incident["upstream_urls"] if len(url) <= 512 and CITATION.fullmatch(url)
     ][:4]

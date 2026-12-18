@@ -9,6 +9,7 @@ import json
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import cache
 from importlib.resources import files
 from typing import Any
 
@@ -20,6 +21,12 @@ from jsonschema.exceptions import ValidationError
 MAX_RESPONSE_BYTES = 1_048_576
 CANONICALIZATION = "smithguard-canonical-json-v1"
 SCHEMAS = frozenset({"2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.5.0"})
+
+
+@cache
+def assessment_validator():
+    schema = json.loads(files("smithguard_client.schemas").joinpath("assessment.json").read_text())
+    return Draft202012Validator(schema, format_checker=FormatChecker())
 
 
 def canonical(value: Any) -> bytes:
@@ -168,10 +175,7 @@ def verify_assessment(
             or signature.get("canonicalization") != CANONICALIZATION
         ):
             return result("unchecked", "unsupported_signature_format")
-        schema = json.loads(
-            files("smithguard_client.schemas").joinpath("assessment.json").read_text()
-        )
-        Draft202012Validator(schema, format_checker=FormatChecker()).validate(body)
+        assessment_validator().validate(body)
         if body["artifact"] != expected_artifact:
             return result("invalid", "coordinate_mismatch")
         if key_raw is None:

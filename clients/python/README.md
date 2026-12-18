@@ -303,3 +303,18 @@ After state loss, obtain an independent latest version and digest from a trusted
 operator before rebuilding. A fresh installation cannot detect replay of a
 still-valid older chain on its own. A valid signature authenticates the answer.
 Check source coverage, freshness, corrections and local applicability separately.
+
+The local interpretation checks the answer, key and target facts together before
+each source evaluation. It records when each result was derived. If target facts
+expire, completed annotations remain historical and omitted evaluations are
+counted. Facts are checked again at export. An incomplete interpretation needs a
+fresh authorized check and does not lower the priority of any version finding.
+
+For scans with more than 64 coordinates, keep the private state file together
+with its numbered progress files. Each full group of 64 is stored once. The
+state file records their digests and the unfinished group. A revision to a
+completed group or an out-of-order scan can instead produce a single complete
+state file. Resume checks the referenced files and the approved preview, then starts a new run and reads fresh answers.
+An interrupted update may leave an unreferenced file. Never treat it as a
+completed check. These local checks detect accidental changes. They do not
+authenticate files against someone who can rewrite the whole directory.

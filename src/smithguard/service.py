@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import Any
 
 from sqlalchemy import func, select
@@ -761,6 +763,16 @@ def _evidence_unknowns(
     return tuple(unknowns)
 
 
+@lru_cache(maxsize=2)
+def _validated_coverage(raw: bytes) -> bytes:
+    # The report contains mutable progress dictionaries. A generation or
+    # object identity is insufficient to prove the exact bytes still match.
+    document = parse_contract("SourceCoverageReport", json.loads(raw)).model_dump(
+        mode="json", exclude_none=False
+    )
+    return canonical_json_bytes(document)
+
+
 class SmithGuardService:
     """Canonical public reads; customer-local and state-changing operations are absent."""
 
@@ -1294,8 +1306,9 @@ class SmithGuardService:
             evidence_label="public",
             expected_governance_policy_sha256=(self._expected_governance_policy_sha256),
         )
-        document = parse_contract(
-            "SourceCoverageReport",
-            report.as_dict(),
-        ).model_dump(mode="json", exclude_none=False)
-        return self._bounded(document)
+        # Freshness, policy and availability are checked by build_coverage_report
+        # on every call, even for a previously validated document.
+        encoded = _validated_coverage(canonical_json_bytes(report.as_dict()))
+        if len(encoded) > self._max_output_bytes:
+            raise ResponseLimitExceeded("response exceeds its fixed byte limit")
+        return json.loads(encoded)
