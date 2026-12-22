@@ -337,3 +337,42 @@ def test_date_only_rights_renewal_keeps_kev_bytes_during_real_sweep(database):
             "published",
             "freshness_verified",
         }
+
+
+def test_feed_pages_bound_database_round_trips(database):
+    from sqlalchemy import event
+
+    from smithguard.bulletin_api import atom_feed
+
+    at = NOW + timedelta(hours=1)
+    with Session(database.engine) as session, session.begin():
+        snapshot(session, {})
+        tick(session)
+        snapshot(session, {f"CVE-2026-{i}": "2026-10-21" for i in range(1000, 1020)}, now=at)
+        tick(session, now=at)
+        store.status_tick(session, now=at)
+
+    queries = []
+    with database.engine.connect() as connection:
+
+        @event.listens_for(connection, "before_cursor_execute")
+        def trace(conn, cursor, sql, params, ctx, many):
+            queries.append(sql)
+
+        for order in ["identity", "newest"]:
+            with Session(connection) as session:
+                queries.clear()
+                page = store.snapshot(session, now=at, limit=20, order=order)
+                assert len(page["items"]) == 20
+                assert len(queries) <= 4
+                assert sum("bulletin_source_status" in q for q in queries) == 1
+        with Session(connection) as session:
+            queries.clear()
+            events = store.events(session, now=at, limit=20)
+            result = atom_feed(session, events, now=at, query={})
+            assert len(events["items"]) == 20
+            assert len(queries) <= 6
+            assert result.count(b"<entry>") == 20
+            keys = [e["bulletin_id"] for e in events["items"]]
+            grouped = store.current_details(session, keys + keys, now=at)
+            assert grouped == {k: store.detail(session, k, now=at) for k in keys}

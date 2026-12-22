@@ -9,6 +9,7 @@ import sys
 from threading import Event
 
 from .discovery import artifact, discover
+from .progress import Progress, read_progress
 from .report import html_report, text_report
 from .run import run
 from .storage import PrivateDirectory
@@ -129,7 +130,7 @@ def main(argv=None):
                 raise ValueError(
                     "selected metadata or scope changed; create and approve a new preview"
                 )
-            resume = output.read_json(args.resume) if args.resume else None
+            resume = read_progress(output, args.resume) if args.resume else None
             facts = output.read_json(args.local_facts) if args.local_facts else None
             stopped = Event()
 
@@ -139,18 +140,7 @@ def main(argv=None):
             reader = PublicReader(budget_seconds=args.budget_seconds, stopped=stopped)
             old_int = signal.signal(signal.SIGINT, cancel)
             old_term = signal.signal(signal.SIGTERM, cancel)
-            previous = None
-            filename = None
-
-            def checkpoint(state):
-                nonlocal previous, filename
-                if previous is None and state.get("stale_fact_sets_at_start"):
-                    print(
-                        str(state["stale_fact_sets_at_start"])
-                        + " supplied fact sets are stale; interpretation will be incomplete."
-                    )
-                filename = "state-" + state["run_id"] + ".json"
-                previous = output.replace_own_json(filename, state, previous_sha256=previous)
+            checkpoint = Progress(output)
 
             try:
                 report, state = run(
@@ -183,7 +173,7 @@ def main(argv=None):
                 signal.signal(signal.SIGINT, old_int)
                 signal.signal(signal.SIGTERM, old_term)
             print("Private local report: " + prefix + ".html")
-            print("Minimal progress: " + filename)
+            print("Minimal progress: " + checkpoint.filename)
             counts = report["counts"]
             print(
                 str(counts["installations"])

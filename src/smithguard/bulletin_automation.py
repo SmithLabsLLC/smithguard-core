@@ -269,47 +269,61 @@ def stage(session, source, candidates, *, now, baseline):
 def qualify_details(connection, source, *, now, fetch, registry, enabled):
     if source not in NETWORK_SOURCES:
         return {"attempted": 0, "failed": 0}
-    with Session(connection) as session:
-        work = session.execute(
-            select(OfficialNoticePending, OfficialNoticeEvidence)
-            .join(
-                OfficialNoticeEvidence,
-                OfficialNoticeEvidence.evidence_id == OfficialNoticePending.evidence_id,
-            )
-            .where(
-                OfficialNoticePending.source_key == source,
-                OfficialNoticePending.processed_at.is_(None),
-                OfficialNoticePending.qualification_required.is_(True),
-                (OfficialNoticePending.next_attempt_at.is_(None))
-                | (OfficialNoticePending.next_attempt_at <= now),
-            )
-            .order_by(
-                case(
-                    (OfficialNoticePending.kind == "corrected", 0),
-                    (OfficialNoticePending.kind == "withdrawn", 0),
-                    (OfficialNoticePending.kind == "recheck", 1),
-                    else_=2,
-                ),
-                OfficialNoticePending.next_attempt_at.asc().nullsfirst(),
-                OfficialNoticePending.updated_at,
-                OfficialNoticePending.first_seen_at,
-                OfficialNoticePending.record_key,
-            )
-            .limit(store.MAX_PENDING)
-        ).all()
-        # At least one slot remains available for a new arrival under sustained rechecks.
-        new = [row for row in work if row[0].kind == "new"]
-        other = [row for row in work if row[0].kind != "new"]
-        work = (
-            (new[:1] + other[: DETAIL_LIMIT - 1] + new[1:] + other[DETAIL_LIMIT - 1 :])[
-                :DETAIL_LIMIT
-            ]
-            if new
-            else other[:DETAIL_LIMIT]
+    if not enabled():
+        return {"attempted": 0, "failed": 0, "failure_categories": {}}
+    limit = DETAIL_LIMIT
+    pending = OfficialNoticePending
+    ordering = (
+        case(
+            (pending.kind.in_(("corrected", "withdrawn")), 0),
+            (pending.kind == "recheck", 1),
+            else_=2,
+        ),
+        pending.next_attempt_at.asc().nullsfirst(),
+        pending.updated_at,
+        pending.first_seen_at,
+        pending.record_key,
+    )
+    eligible = (
+        select(pending.record_key, pending.kind, pending.evidence_id)
+        .where(
+            pending.source_key == source,
+            pending.processed_at.is_(None),
+            pending.qualification_required.is_(True),
+            pending.next_attempt_at.is_(None) | (pending.next_attempt_at <= now),
         )
-        documents = [
-            (pending.record_key, deepcopy(evidence.document)) for pending, evidence in work
-        ]
+        .order_by(*ordering)
+    )
+    # Reserve a new-arrival slot. Each branch needs at most one page of IDs.
+    # Select keys at one snapshot, then load only their immutable evidence IDs.
+    new = eligible.where(pending.kind == "new").limit(limit)
+    rest = eligible.where(pending.kind != "new").limit(limit)
+    selected = new.union_all(rest).subquery()
+    # Restore the original ordering after the union, before assigning slots.
+    keys = (
+        select(pending.record_key, pending.kind, pending.evidence_id)
+        .join(selected, selected.c.record_key == pending.record_key)
+        .where(pending.source_key == source)
+    )
+    with Session(connection) as session:
+        candidates = session.execute(keys.order_by(*ordering)).all()
+        arrivals = [row for row in candidates if row.kind == "new"]
+        others = [row for row in candidates if row.kind != "new"]
+        chosen = (arrivals[:1] + others + arrivals[1:])[:limit]
+        evidence = (
+            dict(
+                session.execute(
+                    select(
+                        OfficialNoticeEvidence.evidence_id, OfficialNoticeEvidence.document
+                    ).where(
+                        OfficialNoticeEvidence.evidence_id.in_([row.evidence_id for row in chosen])
+                    )
+                ).all()
+            )
+            if chosen
+            else {}
+        )
+        documents = [(row.record_key, deepcopy(evidence[row.evidence_id])) for row in chosen]
     attempted = failed = 0
     failure_categories = {}
     for key, value in documents:

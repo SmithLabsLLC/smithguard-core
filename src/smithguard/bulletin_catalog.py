@@ -1,9 +1,10 @@
 """Reuse accepted catalog facts without a second collector or invented freshness."""
 
 import re
+from collections import defaultdict
 from datetime import timedelta
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, true
 from sqlalchemy.orm import aliased
 
 from smithguard.bulletin_contract import BulletinError
@@ -57,19 +58,49 @@ def current_record(session, source, upstream_id):
     )
 
 
-def candidate(session, source, row, *, now):
+def package_page(session, records):
+    """Apply the sentinel limit to each exact revision, before loading documents."""
+    packages = defaultdict(list)
+    catalog = AdvisoryCatalogRecord
+    package = AdvisoryPackageRecord
+    bounded = (
+        select(package)
+        .where(
+            package.source_id == catalog.source_id,
+            package.upstream_record_id == catalog.upstream_record_id,
+            package.revision == catalog.revision,
+            package.catalog_event_id == catalog.catalog_event_id,
+        )
+        .order_by(package.entry_key)
+        .limit(101)
+        .lateral()
+    )
+    entry = aliased(package, bounded)
+    query = (
+        select(entry)
+        .select_from(catalog)
+        .join(bounded, true())
+        .where(catalog.catalog_event_id.in_([r.catalog_event_id for r in records]))
+        .order_by(entry.catalog_event_id, entry.entry_key)
+    )
+    for item in session.scalars(query):
+        packages[item.catalog_event_id].append(item)
+    return packages
+
+
+def candidate(session, source, row, *, now, packages=None, members=None):
     public_url = row.canonical_url
     attribution = []
     license_expression = None
     if source in {"go-bulletin", "rustsec-bulletin"}:
         from smithguard.supplemental_store import snapshot_facts, source_state
 
-        state, snapshot = source_state(session, CATALOG_SOURCES[source][0], now=now)
-        if state != "fresh" or snapshot is None:
-            raise BulletinError("bulletin_catalog_not_fresh")
-        member = snapshot_facts(session, snapshot.snapshot_id, [row.upstream_record_id]).get(
-            row.upstream_record_id
-        )
+        if members is None:
+            state, snapshot = source_state(session, CATALOG_SOURCES[source][0], now=now)
+            if state != "fresh" or snapshot is None:
+                raise BulletinError("bulletin_catalog_not_fresh")
+            members = snapshot_facts(session, snapshot.snapshot_id, [row.upstream_record_id])
+        member = members.get(row.upstream_record_id)
         if member is None or member["catalog_event_id"] != row.catalog_event_id:
             raise BulletinError("bulletin_catalog_membership")
     if source == "rustsec-bulletin":
@@ -103,60 +134,61 @@ def candidate(session, source, row, *, now):
         or row.source_published_at > now
     ):
         raise BulletinError("bulletin_catalog_record")
-    packages = session.scalars(
-        select(AdvisoryPackageRecord)
-        .where(
-            AdvisoryPackageRecord.catalog_event_id == row.catalog_event_id,
-        )
-        .order_by(AdvisoryPackageRecord.entry_key)
-        .limit(101)
-    ).all()
+    if packages is None:
+        packages = package_page(session, [row])[row.catalog_event_id]
     subjects, fixed, conditions = set(), set(), set()
-    omissions = sum(row.package_omission_counts.values()) + max(0, len(packages) - 100)
+    # Keep memory bounded even for a catalog with thousands of detailed ranges.
+    # A sentinel proves there is more, never how much more.
+    incomplete = set()
+    if any(row.package_omission_counts.values()) or len(packages) > 100:
+        incomplete.add("packages")
+
+    def include(values, value, *, kind, width, limit):
+        if len(value) > width:
+            incomplete.add(kind)
+            return
+        normalized = safe_text(value, width)
+        if len(values) < limit:
+            values.add(normalized)
+        elif normalized not in values:
+            incomplete.add(kind)
+
+    def condition(value):
+        include(conditions, value, kind="conditions", width=500, limit=16)
+
+    def fix(value):
+        include(fixed, value, kind="fixes", width=200, limit=8)
+
     for package in packages[:100]:
         label = f"{package.ecosystem}: {package.name}"
-        if len(label) > 120 or len(subjects) >= 16:
-            omissions += 1
+        if len(label) > 120:
+            incomplete.add("packages")
             continue
-        subjects.add(safe_text(label, 120))
+        subject = safe_text(label, 120)
+        if len(subjects) >= 16 and subject not in subjects:
+            incomplete.add("packages")
+            continue
+        subjects.add(subject)
         for affected in package.affected_ranges:
-            # Preserve source expressions; this is not our assessment/range engine.
             expression = affected.get("expression")
-            if isinstance(expression, str) and len(conditions) < 16:
-                text = f"{label}: {expression}"
-                if len(text) <= 500:
-                    conditions.add(safe_text(text, 500))
-                else:
-                    omissions += 1
+            if isinstance(expression, str):
+                condition(f"{label}: {expression}")
             events = affected.get("events", [])
             if events:
-                expression = "; ".join(
+                description = "; ".join(
                     f"{key} {value}" for event in events for key, value in event.items()
                 )
-                text = f"{label}: source {affected['type']} range: {expression}"
-                if len(text) <= 500 and len(conditions) < 16:
-                    conditions.add(safe_text(text, 500))
-                else:
-                    omissions += 1
+                condition(f"{label}: source {affected['type']} range: {description}")
             for event in events:
                 if "fixed" in event:
-                    text = f"{label} {event['fixed']}"
-                    if len(text) <= 200 and len(fixed) < 8:
-                        fixed.add(safe_text(text))
-                    else:
-                        omissions += 1
+                    fix(f"{label} {event['fixed']}")
             patched = affected.get("first_patched_version")
-            if isinstance(patched, str):
-                text = f"{label} {patched}"
-                if len(text) <= 200 and len(fixed) < 8:
-                    fixed.add(safe_text(text))
-                else:
-                    omissions += 1
+            if isinstance(patched, str) and patched:
+                fix(f"{label} {patched}")
         if package.exact_versions:
-            text = f"{label}: exact versions " + ", ".join(package.exact_versions[:10])
-            if len(text) <= 500 and len(conditions) < 16:
-                conditions.add(safe_text(text, 500))
-            omissions += max(0, len(package.exact_versions) - 10)
+            condition(f"{label}: exact versions " + ", ".join(package.exact_versions[:10]))
+            if len(package.exact_versions) > 10:
+                incomplete.add("conditions")
     aliases = sorted(set(row.aliases + [row.upstream_record_id]))
     if len(aliases) > 100 or any(len(x) > 100 for x in aliases):
         raise BulletinError("bulletin_catalog_aliases")
@@ -170,12 +202,15 @@ def candidate(session, source, row, *, now):
     facts.update(
         withdrawn=row.state == "withdrawn",
         conditions=sorted(conditions),
-        omissions=omissions,
+        omissions=0,
         catalog_event_id=row.catalog_event_id,
         catalog_revision=row.revision,
         attribution_urls=attribution,
         license_expression=license_expression,
     )
+    if incomplete:
+        del facts["omissions"]
+        facts["omitted_categories"] = sorted(incomplete)
     return SourceCandidate(
         source, public_url, row.source_published_at, row.source_updated_at, facts
     )
@@ -215,12 +250,38 @@ def candidates(session, source, *, now, baseline, known_urls):
     if len(rows) > 10000:
         raise BulletinError("bulletin_catalog_population")
     result, omitted = [], 0
-    for record in rows:
-        try:
-            result.append(candidate(session, source, record, now=now))
-        except (BulletinError, KeyError, TypeError, ValueError):
-            omitted += 1
-            queue_omission(session, source, record.catalog_event_id, record.record_hash, now=now)
+    snapshot = None
+    if rows and source in {"go-bulletin", "rustsec-bulletin"}:
+        from smithguard.supplemental_store import snapshot_facts, source_state
+
+        state, snapshot = source_state(session, CATALOG_SOURCES[source][0], now=now)
+        if state != "fresh" or snapshot is None:
+            raise BulletinError("bulletin_catalog_not_fresh")
+    for offset in range(0, len(rows), 16):
+        batch = rows[offset : offset + 16]
+        packages = package_page(session, batch)
+        members = None
+        if snapshot is not None:
+            members = snapshot_facts(
+                session, snapshot.snapshot_id, [r.upstream_record_id for r in batch]
+            )
+        for record in batch:
+            try:
+                result.append(
+                    candidate(
+                        session,
+                        source,
+                        record,
+                        now=now,
+                        packages=packages[record.catalog_event_id],
+                        members=members,
+                    )
+                )
+            except (BulletinError, KeyError, TypeError, ValueError):
+                omitted += 1
+                queue_omission(
+                    session, source, record.catalog_event_id, record.record_hash, now=now
+                )
     return result, {
         "collector_observed_at": timestamp(observed),
         "collector_due_at": timestamp(due),
