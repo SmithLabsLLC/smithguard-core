@@ -1,7 +1,7 @@
 # SmithGuard operating guide
 
 Original workflow validation: October 26, 2026, with client 0.1.0. This revision
-documents optional smithguard-client 0.1.4 and assessment schema 2.5.0
+documents optional smithguard-client 0.1.5 and assessment schema 2.5.0
 compatibility (live hosted service verified emitting 2.5.0 on November 30, 2026);
 it does not renew that dated October 26 client 0.1.0 live validation. Package
 checks, live client qualification and hosted release activation have separate
@@ -40,7 +40,7 @@ It rejects ambiguous JSON, unsupported formats, changed fields, wrong coordinate
 wrong key identity and invalid Ed25519 signatures. It does not verify a hand-picked
 summary. Public REST and hosted MCP return the same assessment contract.
 
-Client 0.1.4 is the current documented release. The clients 0.1.1 through 0.1.4
+Client 0.1.5 is the current documented release. The clients 0.1.1 through 0.1.5
 recognize assessment schemas 2.1.0 through 2.5.0 under the
 [versioned verification contract](verification-v1.md). In 2.5, each
 `incidents[].source_reports[]` entry must state `current` or
